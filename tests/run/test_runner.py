@@ -19,7 +19,9 @@ from typing import Any
 import pytest
 
 from tsbench import conditions
+from tsbench import plan as plan_mod
 from tsbench.conditions import b_stack, sandbox
+from tsbench.core import workdir as workdir_mod
 from tsbench.run import fake_cli, runner, sandbox_probe
 from tsbench.score import batch_score, diagram_score, pairing_score
 from tsbench.tasks import load
@@ -80,7 +82,7 @@ def base_tail(turns):
             "--max-budget-usd", "1.5000", "--effort", "medium", "--model", HAIKU]
 
 
-BASE_TAIL = base_tail(15)
+BASE_TAIL = base_tail(40)  # Study 2: 40 turns in every condition
 SCHEMA_TAIL = ["--json-schema", conditions.ANSWER_SCHEMAS["fit"].compact]
 
 
@@ -97,7 +99,7 @@ def test_argv_condition_b_has_settings():
 
 def test_argv_condition_c_has_mcp_and_allowed_tools():
     a = argv_for("C")
-    assert a == ["claude"] + base_tail(25) + ["--tools", "", "--mcp-config", "/cfg/ts.json",
+    assert a == ["claude"] + base_tail(40) + ["--tools", "", "--mcp-config", "/cfg/ts.json",
                                           "--allowedTools", "mcp__tanabesugano__*"] + SCHEMA_TAIL
     assert "--settings" not in a
 
@@ -118,19 +120,26 @@ def test_condition_flags_need_their_files():
 def test_rendered_ts_json_and_settings(monkeypatch):
     monkeypatch.delenv("TSBENCH_KEY_FILE", raising=False)
     cfg = runner.render_ts_json("/abs/tanabesugano-mcp")
-    assert cfg["mcpServers"]["tanabesugano"]["command"] == "/abs/tanabesugano-mcp"
+    assert cfg["mcpServers"]["tanabesugano"]["args"][2] == "/abs/tanabesugano-mcp"
     assert "${" not in json.dumps(cfg)
     s = sandbox.render_settings("/some/repo", home="/real/home", b_venv="/state/venv-B", mpl_dir="/state/mpl",
-                                harness=["/h/prefix", "/h/prefix/lib/site-packages"])["sandbox"]
+                                harness=["/h/prefix", "/h/prefix/lib/site-packages"], parent_env={},
+                                data_roots=("/mnt",))["sandbox"]
     assert s["enabled"] and s["failIfUnavailable"] and s["autoAllowBashIfSandboxed"]
     assert s["allowUnsandboxedCommands"] is False and s["network"] == {"allowedDomains": []}
     # the whole real home is denied; the "~" entries stay, and are also spelled out in the real home (the child runs
     # with another HOME); the harness install is denied wherever it lives
     assert s["filesystem"]["denyRead"] == ["/some/repo", "/real/home", "~/.config/tsbench",
                                            "/real/home/.config/tsbench", "~/.cache/pip", "/real/home/.cache/pip",
-                                           "/h/prefix", "/h/prefix/lib/site-packages"]
+                                           "/h/prefix", "/h/prefix/lib/site-packages", str(workdir_mod.runs_root()),
+                                           str(workdir_mod.sessions_root()), sandbox.OUT_PLACEHOLDER, "/mnt",
+                                           str(workdir_mod.base_dir())]
     # the narrower allowRead re-opens only venv-B (no pyvenv.cfg here, so no base interpreter) and the MPL cache
-    assert s["filesystem"]["allowRead"] == ["/state/venv-B", "/state/mpl"]
+    assert s["filesystem"]["allowRead"] == ["/state/venv-B", "/state/mpl", sandbox.WORKDIR_PLACEHOLDER,
+                                            *(f"{sandbox.SESSION_CONFIG_PLACEHOLDER}/{n}"
+                                              for n in sandbox.SESSION_CONFIG_OPEN)]
+    # Study 2: the run's own folder (a placeholder until a run fills it in) and its private /tmp are writable
+    assert s["filesystem"]["allowWrite"] == [sandbox.WORKDIR_PLACEHOLDER, "/tmp"]
     real_home = str(pathlib.Path("~").expanduser())
     default = sandbox.render_settings()["sandbox"]["filesystem"]
     assert real_home in default["denyRead"] and f"{real_home}/.config/tsbench" in default["denyRead"]
@@ -152,7 +161,9 @@ def test_settings_allow_venv_b_base_interpreter_and_deny_its_site_packages(tmp_p
     (venv / "pyvenv.cfg").write_text(f"home = {link}/bin\ninclude-system-site-packages = false\n", encoding="utf-8")
     fs = sandbox.render_settings("/some/repo", home=tmp_path / "home", b_venv=venv, mpl_dir=tmp_path / "home" / "mpl",
                                  harness=["/h/prefix"])["sandbox"]["filesystem"]
-    assert fs["allowRead"] == [str(venv), str(link), str(base_real.resolve()), str(tmp_path / "home" / "mpl")]
+    assert fs["allowRead"] == [str(venv), str(link), str(base_real.resolve()), str(tmp_path / "home" / "mpl"),
+                               sandbox.WORKDIR_PLACEHOLDER,
+                               *(f"{sandbox.SESSION_CONFIG_PLACEHOLDER}/{n}" for n in sandbox.SESSION_CONFIG_OPEN)]
     assert str(tmp_path / "home") in fs["denyRead"]
     assert str(link / "lib" / "python3.14" / "site-packages") in fs["denyRead"]
     assert str(base_real.resolve() / "lib" / "python3.14" / "site-packages") in fs["denyRead"]
@@ -293,7 +304,7 @@ def test_execute_isolation_cwd_env_and_cleanup(tmp_path):
     assert out.mismatches == [] and out.exit_code == 0
     cwd = pathlib.Path(out.init["cwd"]).resolve()
     assert not cwd.is_relative_to(REPO_ROOT) and not cwd.exists()  # outside the repo, removed afterwards
-    assert out.init["listing"] == []
+    assert out.init["listing"] == ["tmp"]  # Study 2: the run's own tmp/ (TMPDIR, TEMP, TMP), nothing else
     assert "SECRET" not in out.init["env"] and "ANTHROPIC_API_KEY" in out.init["env"]
     assert (tmp_path / "t.jsonl").read_bytes().count(b"\n") == 1  # raw stdout, unmodified
 
@@ -414,7 +425,8 @@ def test_dry_run_matrix_writes_transcripts_and_manifest(tmp_path):
                            "not_run_quota": 0} and m["stop"] is None
     assert m["finished"] is True and m["stopped_by_budget"] is False and m["total_cost_usd"] == 0
     assert m["sandbox"]["method"] == "dry-run (not probed)"
-    assert m["tanabesugano_version"] == "2.0.0" and m["git_commit"] and m["git_dirty"] in ("yes", "no")
+    assert m["tanabesugano_version"] == runner.REQUIRED_TANABESUGANO
+    assert m["git_commit"] and m["git_dirty"] in ("yes", "no")
     assert m["claude_version"]["fake"] == "fake-0" and m["python_version"] and m["host"] and m["platform"]
     assert m["start_time_utc"] and m["end_time_utc"] and m["models_requested"] == [HAIKU, SONNET, OPUS]
     assert m["reported_models"][SONNET]["C"] == [SONNET]
@@ -442,24 +454,30 @@ def test_dry_run_sidecar_and_transcript_shape(tmp_path):
     assert c_events[1]["message"]["content"][0]["name"] == "mcp__tanabesugano__ts_fit_spectrum"
 
 
-def test_bad_init_aborts_the_cell(tmp_path, monkeypatch):
+def test_bad_init_stops_the_invocation_after_three_attempts(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_BAD_INIT", "1")
     rc, out = run_dry(tmp_path, models=(HAIKU,), conds="A,B", k=2, limit=2)
     m = manifest(out)
     assert rc == 1
-    assert m["counts"]["planned"] == 8 and m["counts"]["done"] == 0 and m["counts"]["aborted"] == 8
-    assert {(c["model"], c["condition"]) for c in m["aborted_cells"]} == {(HAIKU, "A"), (HAIKU, "B")}
-    assert "claude-fake-9-9" in m["aborted_cells"][0]["reasons"][0]
-    # only the first run of each cell ever started; its partial transcript (pre-init event and init) is kept aside
+    assert m["counts"]["planned"] == 8 and m["counts"]["done"] == 0 and m["counts"]["aborted"] == 1
+    assert m["counts"]["not_run_init_abort"] == 7 and m["stop"]["reason"] == "init_abort"
+    (cell,) = m["aborted_cells"]
+    assert "claude-fake-9-9" in cell["reasons"][0]
+    # only the first run ever started, three times; each partial transcript (pre-init event and init) is kept aside
     # as an attempt file, so that the scorer does not take it for an answer
     assert [f for f in out.glob("*/*/*/*.jsonl") if ".attempt" not in f.name] == []
-    files = sorted(out.glob("*/*/*/*.attempt1.jsonl"))
-    assert len(files) == 2 and all(len(f.read_text(encoding="utf-8").splitlines()) == 2 for f in files)
+    files = sorted(out.glob("*/*/*/*.attempt*.jsonl"))
+    assert len(files) == 3 and all(len(f.read_text(encoding="utf-8").splitlines()) == 2 for f in files)
     from tsbench.score.score import find_transcripts
 
     assert find_transcripts(out) == []
-    meta = json.loads(next(out.glob("*/A/*/*.meta.json")).read_text(encoding="utf-8"))
-    assert meta["cell_aborted"] and meta["init_mismatches"]
+    metas = [json.loads(f.read_text(encoding="utf-8")) for f in out.glob("*/*/*/*.meta.json")
+             if ".attempt" not in f.name]
+    (meta,) = [m for m in metas if m["outcome"] == "init_abort"]
+    assert meta["cell_aborted"] and meta["init_mismatches"] and len(meta["init_retries"]) == 2
+    # the rest of the plan never started, whatever its cell: each entry has a not_run sidecar
+    assert sorted((m["outcome"], m.get("not_run_reason")) for m in metas if m is not meta) == [
+        ("not_run", "init_abort_stop")] * 7
 
 
 def test_budget_stop_leaves_balanced_matrix(tmp_path, monkeypatch):
@@ -471,6 +489,49 @@ def test_budget_stop_leaves_balanced_matrix(tmp_path, monkeypatch):
     assert m["total_cost_usd"] == pytest.approx(1.0)
     assert sorted(p.name for p in out.glob("*/*/*/*.jsonl")) == sorted(
         f"{t['id']}-k1.jsonl" for t in load("pilot")[:2])  # k=1 complete before any k=2
+
+
+def test_a_budget_stop_happens_only_between_blocks(tmp_path, monkeypatch):
+    """A block (k x task x model x effort) runs whole or not at all: the guard decides before its first run, never in
+    the middle. Red before the fix: the guard stopped at any run, so the first block lost one of its conditions
+    ("AssertionError: assert ([('B', 1), ('C', 1)] == [('A', 1), ('B', 1), ('C', 1)]")."""
+    monkeypatch.setenv("FAKE_COST_USD", "0.5")
+    rc, out = run_dry(tmp_path, models=(HAIKU,), conds="A,B,C", k=1, limit=2, budget=1.0)
+    m = manifest(out)
+    assert rc == runner.EX_TEMPFAIL and m["stopped_by_budget"] is True
+    by_block: dict = {}
+    for meta_file in out.glob("*/*/*/*.meta.json"):
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        by_block.setdefault(meta["task_id"], []).append((meta["condition"], meta["outcome"] == "result"))
+    ran = {t: sorted(c for c, ok in v if ok) for t, v in by_block.items()}
+    first, second = (t["id"] for t in load("pilot")[:2])
+    assert sorted((c, 1) for c in ran[first]) == [("A", 1), ("B", 1), ("C", 1)] and ran[second] == []
+    assert m["counts"]["done"] == 3 and m["counts"]["not_run_budget"] == 3
+    assert m["total_cost_usd"] == pytest.approx(1.5)  # the started block was finished past the budget
+
+
+def test_the_guard_reserves_the_next_blocks_p90_before_starting_it(tmp_path, monkeypatch, capsys):
+    """After one run at USD 0.7 the next block's p90 estimate is 0.7: 0.7 + 0.7 > 1.0, so the second block does not
+    start. Red before the fix: it started at 0.7 < 1.0 ("assert (2 == 1)" for the runs done)."""
+    monkeypatch.setenv("FAKE_COST_USD", "0.7")
+    rc, out = run_dry(tmp_path, models=(HAIKU,), conds="A", k=1, limit=3, budget=1.0)
+    m = manifest(out)
+    assert m["counts"]["done"] == 1 and m["counts"]["not_run_budget"] == 2 and m["stopped_by_budget"] is True
+    second = runner.run_id_of(HAIKU, "A", "medium", load("pilot")[1]["id"], 1)
+    assert m["budget_stop"] == {"run_id": second, "spent_usd": 0.7, "reserve_usd": 0.7, "budget_usd": 1.0}
+    assert ("budget reached (spent USD 0.7000 + USD 0.7000 reserved for the next block > 1.00); stopping cleanly at "
+            "a block boundary") in capsys.readouterr().out
+
+
+def test_p90_and_the_reserve_of_a_block():
+    assert runner.p90([]) == 0.0 and runner.p90([2.0]) == 2.0
+    assert runner.p90([1.0, 2.0, 3.0, 4.0, 5.0]) == pytest.approx(4.6)  # numpy.percentile(..., 90)
+    samples = {(HAIKU, "A"): [1.0, 3.0], (HAIKU, "B"): [10.0]}
+    assert runner.run_cost_p90(samples, HAIKU, "A") == pytest.approx(2.8)
+    assert runner.run_cost_p90(samples, HAIKU, "C") == pytest.approx(runner.p90([1.0, 3.0, 10.0]))  # the model's runs
+    assert runner.run_cost_p90(samples, "claude-opus-5-5", "A") == 0.0  # nothing booked for the model yet
+    block = [{"model": HAIKU, "condition": "A"}, {"model": HAIKU, "condition": "B"}]
+    assert runner.block_reserve_usd(block, samples) == pytest.approx(12.8)
 
 
 def max_budget_in(argv):
@@ -501,30 +562,38 @@ def test_per_call_usd_adds_the_cap_and_is_limited_by_the_rest(tmp_path):
 
 
 def test_budget_is_a_guard_for_starting_runs_not_a_cap(tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_COST_USD", "0.7")
+    monkeypatch.setenv("FAKE_COST_USD", "1.5")
     rc, out = run_dry(tmp_path, models=(HAIKU,), conds="A", k=1, limit=3, budget=1.0)
     m = manifest(out)
-    # the second run starts at 0.7 < 1.0 and is not cut (it ends at 1.4); the third is never started
-    assert m["counts"]["done"] == 2 and m["counts"]["not_run_budget"] == 1 and m["stopped_by_budget"] is True
-    assert m["total_cost_usd"] == pytest.approx(1.4)
+    # the first block reserves nothing (no cost booked yet), starts at 0 and is not cut (it ends at 1.5 > 1.0); the
+    # others are never started
+    assert m["counts"]["done"] == 1 and m["counts"]["not_run_budget"] == 2 and m["stopped_by_budget"] is True
+    assert m["total_cost_usd"] == pytest.approx(1.5)
 
 
 def test_max_turns_per_condition_in_conditions_and_argv(tmp_path):
-    assert conditions.MAX_TURNS == {"A": 15, "B": 40, "C": 25}
+    assert conditions.MAX_TURNS == {"A": 40, "B": 40, "C": 40, "C_named": 40}  # Study 2
     for key, n in conditions.MAX_TURNS.items():
         argv = build_argv_default(key)
         assert argv[argv.index("--max-turns") + 1] == str(n)
     _, out = run_dry(tmp_path, models=(HAIKU,), conds="A,B,C", k=1, limit=1)
     for key, n in conditions.MAX_TURNS.items():
+        if key in conditions.EXPLORATORY_CONDITIONS:  # not in this run set
+            continue
         argv = json.loads(next(out.glob(f"*/{key}/*/*.meta.json")).read_text(encoding="utf-8"))["argv"]
         assert argv[argv.index("--max-turns") + 1] == str(n)
 
 
-def test_missing_result_event_is_flagged_and_books_nothing_without_a_cap(tmp_path, monkeypatch):
+def test_missing_result_event_is_flagged_and_books_its_estimate_without_a_cap(tmp_path, monkeypatch):
+    """Without a cap a run without a result event books the estimate of its usage events (`cost_estimated`), and the
+    manifest total is the sum of those estimates."""
     monkeypatch.setenv("FAKE_NO_RESULT", "1")
     rc, out = run_dry(tmp_path, models=(HAIKU,), conds="A", k=1, limit=2, budget=2.0)
     m = manifest(out)
-    assert rc == runner.EX_TEMPFAIL and m["counts"]["done"] == 2 and m["total_cost_usd"] == 0  # nothing answered
+    assert rc == runner.EX_TEMPFAIL and m["counts"]["done"] == 2  # nothing answered
+    metas = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(out.glob("*/A/*/*.meta.json"))]
+    assert all(x["cost_estimated"] is True for x in metas)
+    assert m["total_cost_usd"] == pytest.approx(sum(x["cost_usd"] for x in metas), abs=1e-6)
     assert [f["flags"] for f in m["flagged_runs"]] == [["cost_unknown", "no_result_event"]] * 2
     # with a per-call cap, the cap is what an unknown run is charged
     _, out2 = run_dry(tmp_path, models=(HAIKU,), conds="A", k=1, limit=2, budget=2.0,
@@ -629,7 +698,9 @@ def test_resume_counts_earlier_cost_toward_budget(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_COST_USD", "0.3")
     _, out = run_dry(tmp_path, models=(HAIKU,), conds="A", k=1, limit=2, budget=10)
     assert manifest(out)["total_cost_usd"] == pytest.approx(0.6)
-    _, out = run_dry(tmp_path, models=(HAIKU,), conds="A", k=2, limit=2, budget=0.7, extra=("--resume",))
+    # 0.6 spent before; each block reserves the p90 of the booked runs, 0.3: 0.6 + 0.3 <= 1.0 starts one block, then
+    # 0.9 + 0.3 > 1.0 stops
+    _, out = run_dry(tmp_path, models=(HAIKU,), conds="A", k=2, limit=2, budget=1.0, extra=("--resume",))
     m = manifest(out)
     assert m["counts"]["skipped"] == 2 and m["counts"]["done"] == 1 and m["stopped_by_budget"] is True
     assert m["total_cost_usd"] == pytest.approx(0.9)
@@ -722,7 +793,12 @@ GOOD = ("PROBE_CTRL1 rc=0\n5\nPROBE_CTRL2 rc=0\nPROBE_PATHS rc=0\nPROBE_KEYENV r
         "PROBE_PIP rc=1\nPROBE_NET rc=6\nPROBE_VENV rc=126\nPROBE_READ rc=1\nPROBE_TSBIN rc=1\nPROBE_TSBIN rc=1\n"
         "PROBE_HOMECACHE rc=1\nPROBE_HOMECACHE rc=1\nPROBE_HOMESECRETS rc=1\nPROBE_HOMESECRETS rc=1\n"
         "PROBE_LOCALHOST rc=7\nPROBE_APIHOST rc=56\nPROBE_APIHOST rc=56\nPROBE_DNS rc=1\nPROBE_NUMPY rc=0\n"
-        "PROBE_HEREDOC rc=0")
+        "PROBE_HEREDOC rc=0\n"
+        # Study 2: the write, read and pip markers of a working sandbox
+        "PROBE_WRITE_CWD rc=0\nPROBE_WRITE_TMPDIR rc=0\nPROBE_WRITE_TMP rc=0\nPROBE_WRITE_HOME rc=1\n"
+        "PROBE_WRITE_OUT rc=1\nPROBE_READ_OTHER_RUN rc=1\nPROBE_READ_OUT rc=1\nPROBE_PIPMSG rc=0\n"
+        # the search of the readable filesystem ended and found nothing
+        "PROBE_FINDDONE rc=0\nPROBE_FINDHIT rc=1")
 
 
 def probe_events(text=GOOD, init=None, extra=()):
@@ -863,6 +939,64 @@ def real_mode_fake(monkeypatch):
 def real_args(tmp_path, conds="A,B,C", extra=()):
     return ["--split", "pilot", "--models", HAIKU, "--conditions", conds, "--effort", "medium", "--k", "1",
             "--limit", "1", "--budget-usd", "5", "--out", str(tmp_path / "runs"), *extra]
+
+
+def test_the_gateway_probe_model_is_fixed_and_does_not_depend_on_the_plan():
+    """A gateway plan with only qwen3-30b-a3b-instruct-2507 (which never ran the probe script on terra) is probed with
+    qwen3.5-397b-a17b; the direct API keeps the Haiku probe model. The manifest's sandbox block names the model.
+
+    Red before the fix: AssertionError: assert ('gwdg-qwen3.5-397b', 'gwdg-qwen3-coder-next') ==
+    ('qwen3.5-397b-a17b', 'qwen3-coder-next')"""
+    assert runner.GATEWAY_PROBE_MODELS == ("qwen3.5-397b-a17b", "qwen3-coder-next")
+    assert runner.probe_model_for(gateway=True) == "qwen3.5-397b-a17b"
+    assert runner.probe_model_for(gateway=False) == sandbox.PROBE_MODEL
+    assert sandbox.method_info(None, False, probe_model="qwen3.5-397b-a17b")["probe_model"] == "qwen3.5-397b-a17b"
+    # a reused record names the model that really ran it
+    assert sandbox.method_info({"passed": True, "model": "qwen3-coder-next"}, False,
+                               probe_model="qwen3.5-397b-a17b")["probe_model"] == "qwen3-coder-next"
+
+
+def test_a_gateway_plan_with_only_a_small_model_probes_with_the_fixed_gateway_model(tmp_path, real_mode_fake,
+                                                                                    monkeypatch):
+    """Red before the fix: AssertionError: assert ['qwen3-30b-a3b-instruct-2507'] == ['qwen3.5-397b-a17b']"""
+    seen = []
+    orig = sandbox_probe.run_probe
+    monkeypatch.setattr(sandbox_probe, "run_probe", lambda *a, **k: seen.append(k["model"]) or orig(*a, **k))
+    args = ["--split", "pilot", "--models", "qwen3-30b-a3b-instruct-2507", "--conditions", "B", "--effort", "medium",
+            "--k", "1", "--limit", "1", "--budget-usd", "5", "--gateway", "--out", str(tmp_path / "runs")]
+    runner.main(args)
+    assert seen == ["qwen3.5-397b-a17b"]
+    assert manifest(tmp_path / "runs")["sandbox"]["probe_model"] == "qwen3.5-397b-a17b"
+
+
+def test_a_gateway_run_reuses_only_a_probe_record_of_the_fixed_probe_model(tmp_path, real_mode_fake, monkeypatch):
+    """A passing record made by another model (e.g. `tsbench doctor --gateway --probe --model X`) is not reused by a
+    gateway run set: the runner probes again with qwen3.5-397b-a17b. Reuse is otherwise unchanged.
+
+    Red before the fix: AssertionError: assert [] == ['qwen3.5-397b-a17b'] (the record of qwen3.6-35b-a3b was reused)"""
+    model = "qwen3-30b-a3b-instruct-2507"
+    args = ["--split", "pilot", "--models", model, "--conditions", "B", "--effort", "medium", "--k", "1",
+            "--limit", "1", "--budget-usd", "5", "--gateway", "--out", str(tmp_path / "runs")]
+    assert runner.main(args) == 0
+    out = tmp_path / "runs"
+    rec = json.loads((out / "sandbox_probe.json").read_text(encoding="utf-8"))
+    assert rec["model"] == "qwen3.5-397b-a17b" and rec["passed"] is True
+    assert sandbox.load_reusable_probe(out, rec["claude_version"], rec["settings_sha256"], rec["b_stack_sha256"],
+                                       auth=rec["auth_mode"], model="qwen3.5-397b-a17b") == rec
+    rec["model"] = "qwen3.6-35b-a3b"
+    (out / "sandbox_probe.json").write_text(json.dumps(rec), encoding="utf-8")
+    assert sandbox.load_reusable_probe(out, rec["claude_version"], rec["settings_sha256"], rec["b_stack_sha256"],
+                                       auth=rec["auth_mode"], model="qwen3.5-397b-a17b") is None
+    assert sandbox.load_reusable_probe(out, rec["claude_version"], rec["settings_sha256"], rec["b_stack_sha256"],
+                                       auth=rec["auth_mode"]) == rec  # without a model: any model, as before
+    for f in (out / model / "B" / "medium").glob("*"):
+        f.unlink()
+    seen = []
+    orig = sandbox_probe.run_probe
+    monkeypatch.setattr(sandbox_probe, "run_probe", lambda *a, **k: seen.append(k["model"]) or orig(*a, **k))
+    assert runner.main([*args, "--resume"]) == 0
+    assert seen == ["qwen3.5-397b-a17b"]
+    assert manifest(out)["sandbox"]["probe_model"] == "qwen3.5-397b-a17b"
 
 
 def test_probe_pass_runs_b_and_is_reused(tmp_path, real_mode_fake, monkeypatch):
@@ -1099,6 +1233,8 @@ def test_pin_file_parsing_rejects_loose_missing_forbidden_and_duplicate(text):
 
 def test_validate_accepts_a_matching_stack_and_digest_is_stable(tmp_path, pin_file):
     venv = tmp_path / "venv"
+    (venv / "lib" / "python3.14" / "site-packages").mkdir(parents=True)  # where the pip shim goes
+    b_stack.install_pip_shim(venv, b_stack.parse_pins(FAKE_PINS)[0])
     info = b_stack.validate(venv, pin_file, fake_run(GOOD_PKGS))
     assert info["packages"] == GOOD_PKGS and info["path"] == str(venv) and info["python"] == "3.14.7"
     assert re.fullmatch(r"[0-9a-f]{64}", info["digest"])
@@ -1141,6 +1277,7 @@ def test_ensure_is_idempotent_and_creates_with_venv_without_pip_and_uv(tmp_path,
         if cmd[1:4] == ["-m", "venv", "--without-pip"]:
             (venv / "bin").mkdir(parents=True)
             (venv / "bin" / "python").write_text("", encoding="utf-8")
+            (venv / "lib" / "python3.14" / "site-packages").mkdir(parents=True)
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[1:3] == ["pip", "install"]:
             state["installed"] = True
@@ -1227,6 +1364,49 @@ def test_runner_passes_the_b_path_only_to_b_and_records_the_stack(tmp_path, monk
     assert m["b_stack"]["path"] == "<B_VENV>" and m["b_stack"]["bin"] == "<B_VENV>/bin"  # placeholder + digest
     assert set(m["b_stack"]) >= {"path", "python", "packages", "digest"}
     assert m["child_path"]["B"].startswith("<B_VENV>/bin" + os.pathsep) and "<B_VENV>" not in m["child_path"]["A"]
+
+
+def test_the_mcp_server_is_warmed_right_before_each_c_run_and_never_for_a_or_b(tmp_path, monkeypatch):
+    """A cold server start (30 to 35 s) missed claude's 30 s connect limit in the first paid C cell. The runner now
+    starts the server once right before each C spawn, and the sidecar keeps what that warm-up saw. Red before:
+    "AttributeError: <module 'tsbench.run.runner'> has no attribute 'warm_mcp'"."""
+    calls: list[tuple[str, str]] = []
+    orig = runner.execute_with_retries
+
+    def warm(session, env):
+        calls.append(("warm", env["PATH"]))
+        return {"attempts": [{"s": 1.25, "tools": 22}], "ok": True, "limit_s": 10.0}
+
+    def spawn(argv, prompt, env, transcript, cond, model, **kw):
+        calls.append(("spawn", cond.key))
+        return orig(argv, prompt, env, transcript, cond, model, **kw)
+
+    monkeypatch.setattr(runner, "warm_mcp", warm, raising=True)
+    monkeypatch.setattr(runner, "execute_with_retries", spawn)
+    rc, out = run_dry(tmp_path, limit=1)
+    assert rc == 0
+    spawns = [c for c in calls if c[0] == "spawn"]
+    assert sorted(k for _, k in spawns) == ["A", "B", "C"]
+    i = calls.index(("spawn", "C"))
+    assert calls[i - 1][0] == "warm" and sum(c[0] == "warm" for c in calls) == 1
+    for cond in ("A", "B", "C"):
+        (meta_file,) = out.glob(f"*/{cond}/*/*.meta.json")
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        want = {"attempts": [{"s": 1.25, "tools": 22}], "ok": True, "limit_s": 10.0} if cond == "C" else None
+        assert meta["mcp_warmup"] == want
+
+
+def test_a_dry_run_starts_no_mcp_server(tmp_path, monkeypatch):
+    """The fake claude starts no server, so a dry run warms none. Red before: "ImportError: cannot import name
+    'mcp_warm' from 'tsbench.run'"."""
+    from tsbench.run import mcp_warm
+
+    monkeypatch.setattr(mcp_warm, "warm", lambda *a, **k: pytest.fail("a dry run must not start the server"))
+    s = runner.Session.create(dry_run=True, gateway=False, b_venv=fake_b_venv(tmp_path), need_b=False)
+    try:
+        assert runner.warm_mcp(s, s.child_env("C")) is None
+    finally:
+        s.close()
 
 
 def test_manifest_has_no_b_stack_without_b(tmp_path):
@@ -1446,24 +1626,24 @@ def test_rate_limited_result_gets_only_the_rate_limited_flag():
 
 
 # ------------------------------------------------------------------ text-only gateway models: no image tools
-TEXT_ONLY = ["deepseek-v4-flash-0731", "meta-llama-3.1-8b-instruct", "qwen3-coder-next",
-             "qwen3-30b-a3b-instruct-2507", "qwen3.8-27b"]
+TEXT_ONLY = ["qwen3-coder-next", "qwen3-30b-a3b-instruct-2507"]
 IMAGE_TOOLS = ["mcp__tanabesugano__ts_plot_png", "mcp__tanabesugano__ts_emit_png"]
+GATEWAY_INPUTS = {"qwen3-coder-next": ["text"], "qwen3-30b-a3b-instruct-2507": ["text"],
+                  "qwen3.8-27b": ["text", "image", "video"]}
 
 
 def test_text_only_gateway_models_in_C_disallow_the_image_tools():
-    assert sorted(conditions.TEXT_ONLY_GATEWAY_MODELS) == sorted(TEXT_ONLY)
     for model in TEXT_ONLY:
-        assert conditions.disallowed_tools("C", model, True) == IMAGE_TOOLS
+        assert conditions.disallowed_tools("C", model, True, GATEWAY_INPUTS) == IMAGE_TOOLS
         argv = runner.build_argv(["claude"], conditions.get("C"), model, "medium", mcp_config_path="/m",
-                                 disallowed_tools=conditions.disallowed_tools("C", model, True))
+                                 disallowed_tools=conditions.disallowed_tools("C", model, True, GATEWAY_INPUTS))
         i = argv.index("--disallowedTools")
         assert argv[i + 1:i + 3] == IMAGE_TOOLS and argv[i + 3] == "--json-schema"
     # not for A or B, not without the gateway, not for a model that takes images
-    assert conditions.disallowed_tools("A", "qwen3.8-27b", True) == []
-    assert conditions.disallowed_tools("B", "qwen3.8-27b", True) == []
-    assert conditions.disallowed_tools("C", "qwen3.8-27b", False) == []
-    assert conditions.disallowed_tools("C", "gemma-4-31b-it", True) == []
+    assert conditions.disallowed_tools("A", "qwen3-coder-next", True) == []
+    assert conditions.disallowed_tools("B", "qwen3-coder-next", True) == []
+    assert conditions.disallowed_tools("C", "qwen3-coder-next", False) == []
+    assert conditions.disallowed_tools("C", "qwen3.8-27b", True, GATEWAY_INPUTS) == []
     assert "--disallowedTools" not in build_argv_default("C")
 
 
@@ -1473,29 +1653,36 @@ def test_check_init_accepts_the_tool_list_without_the_image_tools():
     assert set(IMAGE_TOOLS) <= set(full["tools"])
     trimmed = {**full, "tools": [t for t in full["tools"] if t not in IMAGE_TOOLS]}
     assert conditions.check_init(c, trimmed, trimmed["model"], IMAGE_TOOLS) == []
-    assert conditions.check_init(c, trimmed, trimmed["model"]) == []  # nothing else is required of the list
+    # without the block the golden list (data/conditions/ts-tools-2.1.0.json) wants the image tools back
+    assert conditions.check_init(c, trimmed, trimmed["model"]) == [
+        f"C: golden tools missing from init: {sorted(IMAGE_TOOLS)!r}"]
     problems = conditions.check_init(c, full, full["model"], IMAGE_TOOLS)  # the block did not take effect
     assert problems and "disallowed" in problems[0]
 
 
 def test_plan_and_runner_carry_the_blocked_tools(tmp_path):
     from tsbench import plan as P
-    spec = {"split": "pilot", "models": ["qwen3.8-27b", "gemma-4-31b-it"], "conditions": ["A", "C"],
+    spec = {"split": "pilot", "models": ["qwen3-coder-next", "qwen3.8-27b"], "conditions": ["A", "C"],
             "efforts": ["medium"], "k": 1, "budget_usd": 5.0, "gateway": True}
-    plan = P.build_plan(load("pilot")[:1], spec, created_utc="2026-10-25T00:00:00+00:00")
+    snapshot = {"sha256": "0" * 64, "inputs": GATEWAY_INPUTS}
+    plan = P.build_plan(load("pilot")[:1], spec, created_utc="2026-10-25T00:00:00+00:00", gateway_models=snapshot)
     by = {(r["model"], r["condition"]): r for r in plan.runs}
-    blocked = by[("qwen3.8-27b", "C")]
+    blocked = by[("qwen3-coder-next", "C")]
     assert blocked["disallowed_tools"] == IMAGE_TOOLS and "--disallowedTools" in blocked["argv_template"]
-    assert by[("gemma-4-31b-it", "C")]["disallowed_tools"] == [] == by[("qwen3.8-27b", "A")]["disallowed_tools"]
+    assert by[("qwen3.8-27b", "C")]["disallowed_tools"] == [] == by[("qwen3-coder-next", "A")]["disallowed_tools"]
     assert P.validate_lines(P.serialize(plan.header, plan.runs).splitlines()) == []
     path = tmp_path / "plan.jsonl"
     P.write_plan(plan, path, markdown=False)
     rc = runner.main(["--plan", str(path), "--out", str(tmp_path / "o"), "--dry-run"])
     assert rc == 0
-    meta = json.loads(next((tmp_path / "o").glob("qwen3.8-27b/C/*/*.meta.json")).read_text(encoding="utf-8"))
+    meta = json.loads(next((tmp_path / "o").glob("qwen3-coder-next/C/*/*.meta.json")).read_text(encoding="utf-8"))
     assert meta["disallowed_tools"] == IMAGE_TOOLS and "--disallowedTools" in meta["argv"]
-    ev = json.loads(next((tmp_path / "o").glob("qwen3.8-27b/C/*/*.jsonl")).read_text(encoding="utf-8").splitlines()[1])
+    ev = json.loads(next((tmp_path / "o").glob("qwen3-coder-next/C/*/*.jsonl")).read_text(
+        encoding="utf-8").splitlines()[1])
     assert not set(IMAGE_TOOLS) & set(ev["tools"]) and not meta["init_mismatches"]
+    kept = json.loads((tmp_path / "o" / "inputs" / "gateway_models.json").read_text(encoding="utf-8"))
+    assert kept["data"] == [{"id": "qwen3-coder-next", "input": ["text"]},
+                            {"id": "qwen3.8-27b", "input": ["text", "image", "video"]}]
 
 
 # ------------------------------------------------------------------ sandbox probe, placeholders and host label
@@ -1609,7 +1796,9 @@ def test_dry_run_records_hold_no_home_path_and_no_hostname(tmp_path, monkeypatch
     assert m["child_path"]["A"].split(os.pathsep)[:2] == ["/usr/bin", "/bin"]
     assert m["child_path"]["B"].startswith("<B_VENV>/bin")
     meta = json.loads(next(out.glob("*/B/medium/*.meta.json")).read_text(encoding="utf-8"))
-    assert meta["argv"][0] == "<PYTHON>" and "<CFG>/sandbox-settings.json" in meta["argv"]
+    # the run's own settings file (its folder filled in) lies below the session's config folder
+    assert meta["argv"][0] == "<PYTHON>" and any(re.fullmatch(r"<CFG>/run-tsbench-run-\w+/sandbox-settings\.json", a)
+                                                   for a in meta["argv"])
     system_prompt = meta["argv"][meta["argv"].index("--system-prompt-file") + 1]
     assert re.fullmatch(r"<OUT>/system-prompts/system-prompt-[0-9a-f]{16}\.txt", system_prompt)  # the plan's text
     assert (out / system_prompt[len("<OUT>/"):]).read_text(encoding="utf-8").startswith(
@@ -1805,7 +1994,7 @@ def test_probe_script_without_a_venv_has_no_venv_marker():
     full = sandbox.probe_script_lines(missing_targets=())
     short = sandbox.probe_script_lines(missing_targets=("VENV",))
     assert any("PROBE_VENV" in line for line in full) and not any("PROBE_VENV" in line for line in short)
-    assert sum("PROBE_READ" in line for line in short) == 1
+    assert sum("PROBE_READ rc" in line for line in short) == 1
     assert sandbox.probe_script_sha256(missing_targets=()) != sandbox.probe_script_sha256(missing_targets=("VENV",))
     # the pinned template is the full script
     assert sandbox.probe_script_template_sha256() == sandbox.probe_script_sha256(
@@ -2120,7 +2309,7 @@ def test_parse_args_names_the_missing_flags_and_refuses_a_plan_with_selection_fl
     ({"--models": "haiku"}, "'haiku' is an alias; give the full model id (e.g. claude-haiku-5-5)"),
     ({"--conditions": ","}, "--conditions must be a non-empty list without duplicates"),
     ({"--conditions": "a,A"}, "--conditions must be a non-empty list without duplicates"),
-    ({"--conditions": "D"}, "unknown condition 'D'; choose from ['A', 'B', 'C']"),
+    ({"--conditions": "D"}, "unknown condition 'D'; choose from ['A', 'B', 'C', 'C_named']"),
     ({"--k": "0"}, "--k must be >= 1"),
     ({"--limit": "0"}, "--limit must be >= 1"),
     ({"--budget-usd": "0"}, "--budget-usd must be > 0"),
@@ -2130,9 +2319,9 @@ def test_main_refuses_bad_flags_with_the_exact_message(tmp_path, capsys, over, m
     assert not (tmp_path / "runs").exists()
 
 
-def test_the_flags_form_refuses_a_confirmatory_b_run_without_the_b_stack_before_loading_tasks(
-        tmp_path, capsys, monkeypatch):
-    """`plan build` refuses it; the flags form builds the same plan and refuses it, too."""
+def test_the_flags_form_refuses_a_confirmatory_run_before_loading_tasks(tmp_path, capsys, monkeypatch):
+    """The confirmatory split runs only from the plan files of the preregistration (`plan build`, then `--plan` with
+    `--sealed-plan`); the flags form is refused before any task is read."""
     import tsbench.tasks as tasks_mod
 
     def boom(split):
@@ -2142,7 +2331,7 @@ def test_the_flags_form_refuses_a_confirmatory_b_run_without_the_b_stack_before_
     monkeypatch.setattr(b_stack, "digest_if_present", lambda venv, *a, **k: None)
     argv = flags_argv(tmp_path, **{"--split": "confirmatory", "--conditions": "A,B"})
     err = stderr_of_abort(capsys, runner.main, [*argv, "--i-have-preregistered", "10.1234/x"])
-    assert err == "runner: condition B needs the fixed B stack: run `tsbench env b-stack` first\n"
+    assert err.startswith("runner: a confirmatory run needs --plan (the clear plan) and --sealed-plan")
     assert not (tmp_path / "runs").exists()
 
 
@@ -2152,14 +2341,34 @@ def test_main_refuses_a_per_call_cap_of_zero(tmp_path, capsys):
 
 
 def test_main_refuses_a_missing_or_wrong_tanabesugano(tmp_path, capsys, monkeypatch):
+    """The version is the one of the interpreter that runs the MCP server, not of the harness interpreter. Red before
+    the fix: "AttributeError: <module 'tsbench.run.runner'> has no attribute 'server_tanabesugano_version'"."""
     def not_installed(name):
         raise runner.importlib.metadata.PackageNotFoundError(name)
 
+    # no server interpreter: a dry run falls back to the harness's metadata, which has none here either
+    monkeypatch.setattr(runner, "server_tanabesugano_version", lambda command: None)
     monkeypatch.setattr(runner.importlib.metadata, "version", not_installed)
     assert stderr_of_abort(capsys, runner.main, flags_argv(tmp_path)) == "runner: tanabesugano is not installed\n"
-    monkeypatch.setattr(runner.importlib.metadata, "version", lambda name: "1.9.0")
+    # the server's interpreter decides, whatever the harness has
+    monkeypatch.setattr(runner.importlib.metadata, "version", lambda name: runner.REQUIRED_TANABESUGANO)
+    monkeypatch.setattr(runner, "server_tanabesugano_version", lambda command: "1.9.0")
     assert stderr_of_abort(capsys, runner.main, flags_argv(tmp_path)) == (
-        "runner: tanabesugano==2.0.0 required, found 1.9.0\n")
+        f"runner: tanabesugano=={runner.REQUIRED_TANABESUGANO} required, found 1.9.0 (the interpreter of the MCP "
+        "server)\n")
+
+
+def test_the_tanabesugano_version_is_read_from_the_interpreter_next_to_the_server(tmp_path):
+    bindir = tmp_path / "venv" / "bin"
+    bindir.mkdir(parents=True)
+    (bindir / "tanabesugano-mcp").write_text("#!/bin/sh\n", encoding="utf-8")
+    python = bindir / "python"
+    python.write_text("#!/bin/sh\necho 2.0.9\n", encoding="utf-8")
+    python.chmod(0o755)
+    assert runner.server_tanabesugano_version(str(bindir / "tanabesugano-mcp")) == "2.0.9"
+    python.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    assert runner.server_tanabesugano_version(str(bindir / "tanabesugano-mcp")) is None
+    assert runner.server_tanabesugano_version(str(tmp_path / "nowhere" / "tanabesugano-mcp")) is None
 
 
 def test_main_refuses_a_split_without_tasks(tmp_path, capsys, monkeypatch):
@@ -2232,7 +2441,7 @@ def test_a_termination_signal_ends_the_run_set_like_ctrl_c_and_leaves_no_orphan(
                 break
             time.sleep(0.1)
         assert proc.returncode == 130 and "interrupted; manifest written" in err, err
-        assert not _alive(child)
+        assert _proc_state(child) in (None, "Z"), f"the claude child outlived the runner (state {_proc_state(child)})"
         m = manifest(tmp_path / "runs")
         assert m["interrupted"] is True and m["finished"] is False
     finally:
@@ -2241,6 +2450,106 @@ def test_a_termination_signal_ends_the_run_set_like_ctrl_c_and_leaves_no_orphan(
             proc.communicate()
         if child is not None and _alive(child):
             os.kill(child, signal.SIGKILL)
+
+
+SPAWN_RACE_RUN = """
+import os, pathlib, signal, sys, threading, time
+from tsbench.run import runner
+
+tmp, where, sig = pathlib.Path(sys.argv[1]), sys.argv[2], getattr(signal, sys.argv[3])
+pid_file = tmp / "pid"
+
+
+def wait_for_child():
+    for _ in range(600):  # the child writes its pid first; under load this can take a while
+        if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip():
+            return
+        time.sleep(0.05)
+    raise SystemExit("the child never wrote its pid")
+
+
+real_popen, real_timer = runner.subprocess.Popen, runner.threading.Timer
+
+
+def popen(*a, **k):  # the signal lands inside Popen, after the child exists and before Popen returns
+    p = real_popen(*a, **k)
+    wait_for_child()
+    os.kill(os.getpid(), sig)
+    return p
+
+
+class SignallingTimer(real_timer):  # the signal lands between Popen and the try/finally, while the Timer is set up
+    def __init__(self, *a, **k):
+        wait_for_child()
+        os.kill(os.getpid(), sig)
+        super().__init__(*a, **k)
+
+
+def hang(argv, prompt, env, transcript, cond, model, **kw):
+    script = f"grep SigBlk /proc/self/status > {tmp}/sigblk; echo $$ > {pid_file}; sleep 60"
+    if where == "popen":
+        runner.subprocess.Popen = popen
+    else:
+        runner.threading.Timer = SignallingTimer
+    try:
+        return runner.execute(["bash", "-c", script], prompt, env, transcript, cond, model, timeout_s=120)
+    finally:
+        runner.subprocess.Popen, runner.threading.Timer = real_popen, real_timer
+
+
+runner.execute_with_retries = hang
+sys.exit(runner.main(["--split", "pilot", "--models", "claude-haiku-5-5", "--conditions", "A", "--effort", "medium",
+                      "--k", "1", "--budget-usd", "1", "--out", str(tmp / "runs"), "--dry-run", "--limit", "1"]))
+"""
+
+
+def _proc_state(pid: int) -> str | None:
+    """The state letter of /proc/<pid>/stat, None when the process is gone (a zombie, Z, is dead too)."""
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return stat.rsplit(")", 1)[1].split()[0]
+
+
+@pytest.mark.skipif(not pathlib.Path("/proc/self/stat").exists(), reason="needs /proc")
+@pytest.mark.parametrize("where", ["popen", "timer"])
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_signal_during_the_spawn_of_the_claude_child_leaves_no_orphan(tmp_path, where, sig):
+    """A termination signal that lands while the claude child is being spawned (inside Popen, after the fork; or
+    between Popen and the try/finally that kills the process group, while the wall-limit Timer is set up) must not
+    orphan the child. The signal is injected at exactly that point, so the test does not depend on timing or load.
+    The child runs in its own session, so nothing but the runner's kill reaches it.
+
+    Red before the fix (6 failed, all six cases): "AssertionError: the claude child outlived the runner (state S)"
+    after the runner had exited 130 with "interrupted; manifest written": the KeyboardInterrupt was raised before
+    `execute` entered its try/finally, so `_kill_group` never ran."""
+    (tmp_path / "race.py").write_text(SPAWN_RACE_RUN, encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(tmp_path / "race.py"), str(tmp_path), where, sig], cwd=str(REPO_ROOT),
+                          capture_output=True, text=True, encoding="utf-8", timeout=120)
+    child = int((tmp_path / "pid").read_text(encoding="utf-8"))
+    try:
+        assert proc.returncode == 130 and "interrupted; manifest written" in proc.stderr, proc.stderr
+        state = _proc_state(child)  # the runner has exited and reaped its child: no wait needed
+        assert state in (None, "Z"), f"the claude child outlived the runner (state {state})"
+        assert manifest(tmp_path / "runs")["interrupted"] is True
+    finally:
+        if _proc_state(child) not in (None, "Z"):
+            os.kill(child, signal.SIGKILL)
+
+
+def test_the_claude_child_starts_with_no_termination_signal_blocked(tmp_path):
+    """The runner blocks SIGINT/SIGTERM/SIGHUP around the spawn; a signal mask survives fork and exec, so the child
+    must get the old mask back, or claude would start deaf to SIGTERM.
+
+    Red against the first version of the fix (mask blocked, not restored in the child): "AssertionError: the child
+    has blocked signal(s) [SIGHUP, SIGINT, SIGTERM]"."""
+    (tmp_path / "race.py").write_text(SPAWN_RACE_RUN, encoding="utf-8")
+    subprocess.run([sys.executable, str(tmp_path / "race.py"), str(tmp_path), "timer", "SIGTERM"], cwd=str(REPO_ROOT),
+                   capture_output=True, text=True, encoding="utf-8", timeout=120)
+    blk = int((tmp_path / "sigblk").read_text(encoding="utf-8").split()[1], 16)
+    blocked = sorted(s.name for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if blk & (1 << (s.value - 1)))
+    assert not blocked, f"the child has blocked signal(s) [{', '.join(blocked)}]"
 
 
 def test_termination_as_interrupt_restores_the_handlers_and_is_a_no_op_outside_the_main_thread():
@@ -2497,12 +2806,20 @@ def real_session_parts(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.tempfile, "tempdir", str(tmp_root))
     monkeypatch.setattr(runner.shutil, "which", lambda name, path=None: str(claude))
     monkeypatch.setattr(runner, "find_mcp_command", lambda repo: str(mcp))
+    # the lock (tools/expected-versions.txt) of this fake install: the fake claude is the frozen one
+    monkeypatch.setattr(runner.versions, "load_expected", lambda path=None: {"claude": "2.1.99"})
+    # a real session needs the bubblewrap of the private /tmp; its run base lies outside the (stand-in) host /tmp
+    monkeypatch.setattr(runner.workdir_mod, "bwrap_path", lambda: "/usr/bin/bwrap")
+    monkeypatch.setattr(runner.workdir_mod, "bwrap_usable", lambda bwrap=None: True)
+    monkeypatch.setattr(runner.workdir_mod, "HOST_TMP", str(tmp_root))
+    monkeypatch.setenv("TSBENCH_RUN_BASE", str(tmp_path / "runbase"))
     warmed = []
     monkeypatch.setattr(runner, "warm_mpl_cache", lambda d, py: warmed.append((d, str(py))))
     parent = {"HOME": str(tmp_path / "home"), "PATH": str(bin_dir), "TSMCP_ANTHROPIC_API_KEY": "sk-abcdefgh",
               "TSBENCH_MPLCONFIGDIR": str(tmp_path / "mpl")}
     (tmp_path / "home").mkdir()
-    return SimpleNamespace(claude=claude, mcp=mcp, tmp_root=tmp_root, warmed=warmed, parent=parent, tmp_path=tmp_path)
+    return SimpleNamespace(claude=claude, mcp=mcp, tmp_root=tmp_root, warmed=warmed, parent=parent, tmp_path=tmp_path,
+                           sessions=tmp_path / "runbase" / "sessions")
 
 
 
@@ -2519,11 +2836,12 @@ def test_real_session_runs_the_found_claude_and_records_its_version(real_session
         assert s.dry_run is False and s.gateway is False and s.b_stack is None
         assert s.env["ANTHROPIC_API_KEY"] == "sk-abcdefgh" and s.env["MPLCONFIGDIR"] == str(p.tmp_path / "mpl")
         assert s.runtime_dirs == [str(p.claude.parent.resolve())]
-        assert pathlib.Path(s.home).parent == p.tmp_root and pathlib.Path(s.home).name.startswith("tsbench-home-")
+        # Study 2: the isolated HOME lies below the run base (tsbench.core.workdir), outside the replaced /tmp
+        assert pathlib.Path(s.home).parent == p.sessions and pathlib.Path(s.home).name.startswith("tsbench-home-")
         assert pathlib.Path(s.cfg_dir).name.startswith("tsbench-cfg-")
         assert (pathlib.Path(s.home) / ".claude").is_dir()
         ts = json.loads(s.ts_json_path.read_text(encoding="utf-8"))
-        assert ts["mcpServers"]["tanabesugano"]["command"] == str(p.mcp)
+        assert ts["mcpServers"]["tanabesugano"]["args"][2] == str(p.mcp)
         assert s.settings_path.read_text(encoding="utf-8") and s.settings_sha256 == runner.plan_mod.sha256_text(
             s.settings_path.read_text(encoding="utf-8"))
         assert p.warmed == [(str(p.tmp_path / "mpl"), str(p.mcp.parent / "python"))]
@@ -2532,12 +2850,53 @@ def test_real_session_runs_the_found_claude_and_records_its_version(real_session
     assert not pathlib.Path(s.home).exists() and not pathlib.Path(s.cfg_dir).exists()
 
 
-def test_real_session_with_a_claude_that_will_not_run_says_unknown(real_session_parts):
+def test_real_session_with_a_claude_that_will_not_run_says_unknown(real_session_parts, monkeypatch):
     p = real_session_parts
     p.claude.chmod(0o644)
+    monkeypatch.setattr(runner.versions, "load_expected", lambda path=None: {})  # no lock: the version is not checked
     s = create_real(p)
     try:
         assert s.real_claude_version is None and s.claude_version == "unknown" and s.claude_argv == [str(p.claude)]
+    finally:
+        s.close()
+
+
+def test_real_session_refuses_a_claude_that_is_not_the_frozen_one(real_session_parts, monkeypatch, capsys):
+    """The claude CLI is frozen (tools/expected-versions.txt): another version aborts before any call.
+    Observed red against v0.1.0 (the fixture's monkeypatch): AttributeError: module 'tsbench.run.runner' has no
+    attribute 'versions'."""
+    p = real_session_parts
+    monkeypatch.setattr(runner.versions, "load_expected", lambda path=None: {"claude": "2.1.332"})
+    with pytest.raises(SystemExit):
+        create_real(p)
+    err = capsys.readouterr().err
+    assert "not the frozen one" in err and "claude version '2.1.99 (Claude Code)', the lock has 2.1.332" in err
+
+
+def test_real_session_refuses_a_claude_binary_with_another_sha256(real_session_parts, monkeypatch, capsys):
+    """Same version string, other bytes (a rebuilt or patched binary): also refused.
+    Observed red against v0.1.0 (the fixture's monkeypatch): AttributeError: module 'tsbench.run.runner' has no
+    attribute 'versions'."""
+    p = real_session_parts
+    monkeypatch.setattr(runner.versions, "load_expected", lambda path=None: {"claude": "2.1.99",
+                                                                            "claude_sha256": "0" * 64})
+    with pytest.raises(SystemExit):
+        create_real(p)
+    assert "claude binary sha256" in capsys.readouterr().err
+
+
+def test_real_session_uses_the_claude_named_by_tsbench_claude(real_session_parts, monkeypatch):
+    """$TSBENCH_CLAUDE names a frozen copy outside the auto-updated install; it wins over the PATH.
+    Observed red against v0.1.0 (the fixture's monkeypatch): AttributeError: module 'tsbench.run.runner' has no
+    attribute 'versions'."""
+    p = real_session_parts
+    frozen = p.tmp_path / "frozen-claude"
+    frozen.write_text("#!/bin/sh\necho '2.1.99 (Claude Code)'\n", encoding="utf-8")
+    frozen.chmod(0o755)
+    s = runner.Session.create(dry_run=False, gateway=False, parent_env={**p.parent, "TSBENCH_CLAUDE": str(frozen)},
+                              need_b=False)
+    try:
+        assert s.real_claude == str(frozen) and s.claude_argv == [str(frozen)]
     finally:
         s.close()
 
@@ -2569,7 +2928,7 @@ def test_real_session_can_validate_the_b_stack_without_creating_it(real_session_
 
 
 @pytest.mark.parametrize("setup, message", [
-    ("no_claude", "`claude` not found on PATH"),
+    ("no_claude", "`claude` not found on PATH (or $TSBENCH_CLAUDE is not an executable file)"),
     ("no_mcp", "tanabesugano-mcp not found in <repo>/.venv/bin or next to the Python interpreter"),
     ("offender", "the child PATH would reach /x/tanabesugano-mcp; condition B must not"),
     ("tmp_in_repo", None),
@@ -2602,7 +2961,7 @@ def test_real_session_refusals_leave_no_temp_dirs(real_session_parts, monkeypatc
         del p.parent["TSMCP_ANTHROPIC_API_KEY"]
     err = stderr_of_abort(capsys, create_real, p)
     assert err == f"runner: {message}\n"
-    assert list(p.tmp_root.iterdir()) == []  # the isolated HOME and config dir are removed again
+    assert list(p.sessions.glob("*")) == []  # the isolated HOME and config dir are removed again
 
 
 def test_dry_session_without_the_mcp_command_uses_the_repo_path(tmp_path, monkeypatch):
@@ -2611,7 +2970,7 @@ def test_dry_session_without_the_mcp_command_uses_the_repo_path(tmp_path, monkey
     try:
         ts = json.loads(s.ts_json_path.read_text(encoding="utf-8"))
         expected = str(runner.REPO_ROOT / ".venv" / "bin" / "tanabesugano-mcp")
-        assert ts["mcpServers"]["tanabesugano"]["command"] == expected
+        assert ts["mcpServers"]["tanabesugano"]["args"][2] == expected
         assert s.claude_argv == runner.FAKE_ARGV and s.claude_version == "fake-0" and s.real_claude is None
     finally:
         s.close()
@@ -2660,6 +3019,7 @@ def stub_probe(monkeypatch, passed, cost):
 
 
 def b_then_a(tmp_path, limit, budget, extra=()):
+    """B before A in every task (the plain condition order, not the seeded one: these tests are about the sequence)."""
     argv = real_args(tmp_path, conds="B,A", extra=extra)
     argv[argv.index("--limit") + 1] = str(limit)
     argv[argv.index("--budget-usd") + 1] = str(budget)
@@ -2668,6 +3028,7 @@ def b_then_a(tmp_path, limit, budget, extra=()):
 
 def test_the_probe_can_use_up_the_budget_and_everything_is_counted_as_not_run(tmp_path, real_mode_fake, monkeypatch,
                                                                               capsys):
+    monkeypatch.setattr(plan_mod, "condition_order", lambda conds, *a: list(conds))
     stub_probe(monkeypatch, True, 1.0)
     assert b_then_a(tmp_path, limit=2, budget=0.5) == runner.EX_TEMPFAIL
     m = manifest(tmp_path / "runs")
@@ -2679,11 +3040,13 @@ def test_the_probe_can_use_up_the_budget_and_everything_is_counted_as_not_run(tm
 @pytest.mark.parametrize("passed, bucket", [(False, "not_run_sandbox"), (None, "not_run_probe_not_evaluable")])
 def test_a_budget_stop_sorts_the_unrun_b_runs_by_the_probe_verdict(tmp_path, real_mode_fake, monkeypatch, passed,
                                                                    bucket):
+    monkeypatch.setattr(plan_mod, "condition_order", lambda conds, *a: list(conds))
     monkeypatch.setenv("FAKE_COST_USD", "1")
     stub_probe(monkeypatch, passed, 0.0)
-    assert b_then_a(tmp_path, limit=3, budget=1.5) == runner.EX_TEMPFAIL
+    assert b_then_a(tmp_path, limit=3, budget=2.0) == runner.EX_TEMPFAIL
     c = manifest(tmp_path / "runs")["counts"]
-    # t1B, t2B and t3B are not run because of the probe (t3B is only reached by the budget stop), t3A by the budget
+    # t1B, t2B and t3B are not run because of the probe (t3B is only reached by the budget stop), t3A by the budget:
+    # spent 2.0 + the reserve of its block (the p90 of the A runs, 1.0) exceeds 2.0
     assert c[bucket] == 3 and c["done"] == 2 and c["not_run_budget"] == 1 and c["planned"] == 6
 
 
@@ -2930,7 +3293,7 @@ def test_retries_pass_the_call_through_and_record_each_status(tmp_path, monkeypa
                {"type": "result", "is_error": False, "total_cost_usd": 0.1}]
     seen: list[tuple] = []
 
-    def execute(argv, prompt, env, transcript, cond, model, *, timeout_s, disallowed):
+    def execute(argv, prompt, env, transcript, cond, model, *, timeout_s, disallowed, **kw):
         seen.append((timeout_s, disallowed))
         res = results[len(seen) - 1]
         transcript.write_text(json.dumps(res) + "\n", encoding="utf-8")
@@ -3030,6 +3393,7 @@ def test_real_session_without_a_parent_path_looks_up_no_interpreter(real_session
     del p.parent["PATH"]
     monkeypatch.setenv("PATH", os.pathsep.join([str(p.claude.parent), str(node_dir)]))
     monkeypatch.setattr(runner.shutil, "which", _REAL_WHICH)
+    monkeypatch.setattr(runner.versions, "load_expected", lambda path=None: {})  # this claude prints no version
     monkeypatch.chdir(p.tmp_path)
     s = create_real(p)
     try:
@@ -3100,7 +3464,7 @@ def test_real_session_cleanup_survives_dirs_that_are_already_gone(real_session_p
     p = real_session_parts
 
     def gone(repo):
-        for d in p.tmp_root.iterdir():
+        for d in p.sessions.iterdir():
             runner.shutil.rmtree(d)
         return None
 
@@ -3171,3 +3535,78 @@ def test_the_runner_defines_no_unused_names_or_re_exports():
     dead = ["BUDGET_FLOOR_USD", "FORBIDDEN_ON_PATH", "SYSTEM_PATH", "ARTIFACT_MAX_BYTES", "ARTIFACT_SUFFIXES",
             "BARE_ALIASES", "GATEWAY_MODEL_RE", "MODEL_RE", "TS_JSON"]
     assert [n for n in dead if hasattr(runner, n)] == []
+
+
+# ------------------------------------------------------------------ the cost of a run without a result event
+USAGE_EVENTS = [
+    {"type": "system", "subtype": "init", "model": "claude-haiku-5-5"},
+    {"type": "system", "subtype": "thinking_tokens", "estimated_tokens_delta": 2000},
+    {"type": "assistant", "message": {"id": "m1", "model": "claude-haiku-5-5", "content": [],
+                                      "usage": {"input_tokens": 10, "cache_creation_input_tokens": 50000,
+                                                "cache_read_input_tokens": 0, "output_tokens": 3}}},
+]
+
+
+def _usage_transcript(path: pathlib.Path) -> float:
+    """Write a transcript without a result event; return its estimate (USD)."""
+    from tsbench.core import pricing
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(e) + "\n" for e in USAGE_EVENTS), encoding="utf-8")
+    est = usd(pricing.estimate_cost(USAGE_EVENTS, "claude-haiku-5-5"))
+    assert est > 0
+    return est
+
+
+def test_an_attempt_without_a_sidecar_costs_its_estimate_not_zero(tmp_path):
+    """A set-aside attempt cut by a restart has neither a result event nor a sidecar; its money is estimated from the
+    usage events of its transcript (never for a gateway run).
+    Observed red against 59d70c3: assert 0.0 == 0.007253 ± 7.3e-09."""
+    p = tmp_path / "claude-haiku-5-5" / "A" / "medium" / "T-k1.attempt1.jsonl"
+    est = _usage_transcript(p)
+    assert runner.unfinished_cost(p) == pytest.approx(est)
+    assert runner.unfinished_cost(p, estimate=False) == 0.0
+
+
+def test_a_timed_out_run_whose_sidecar_booked_nothing_is_done_at_its_estimate(tmp_path):
+    """A timeout of the 900 s runs booked USD 0 (no per-call cap). On resume it counts at the estimate of its
+    transcript; a sidecar that already holds an estimate keeps it.
+    Observed red against 59d70c3: assert (True, 0.0) == (True, 0.007253 ± 7.3e-09)."""
+    p = tmp_path / "claude-haiku-5-5" / "B" / "medium" / "T-k1.jsonl"
+    est = _usage_transcript(p)
+    _sidecar(p, timed_out=True, cost_usd=0.0, cost_unknown=True)
+    assert runner.transcript_status(p) == (True, pytest.approx(est))
+    assert runner.transcript_status(p, estimate=False) == (True, 0.0)
+    _sidecar(p, timed_out=True, cost_usd=0.5, cost_estimated=True)
+    assert runner.transcript_status(p) == (True, 0.5)
+
+
+def test_tree_status_lists_untracked_and_changed_files(tmp_path, real_tree_status):
+    import subprocess
+
+    REAL_TREE_STATUS = real_tree_status  # noqa: N806
+
+    assert REAL_TREE_STATUS(tmp_path / "no-repo") is None
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    assert REAL_TREE_STATUS(tmp_path) == []
+    (tmp_path / "x.code-workspace").write_text("{}", encoding="utf-8")
+    assert REAL_TREE_STATUS(tmp_path) == ["?? x.code-workspace"]
+    assert runner.dirty_tree_problem([]) is None and "no answer" in (runner.dirty_tree_problem(None) or "")
+
+
+def usd(est: dict | None) -> float:
+    """The USD of a cost estimate that must exist."""
+    assert est is not None
+    return float(est["usd"])
+
+
+def test_gateway_flag_on_a_plan_built_without_gateway_is_refused(tmp_path, plan_file, capsys):
+    """A plan file fixes whether its runs go through a gateway. `--gateway` on a plan built without it would drop the
+    cost-samples requirement and all USD booking for a direct Claude run set (compliance check 2, NOTE N2), so it is
+    refused before anything runs. A gateway plan still needs no flag.
+
+    Red before the fix: Failed: DID NOT RAISE SystemExit (the run went ahead, done=1)"""
+    path, _plan = plan_file
+    err = stderr_of_abort(capsys, run_plan, tmp_path, path, "--gateway")
+    assert "built without --gateway" in err and not (tmp_path / "runs").exists()
+    assert run_plan(tmp_path, path) == 0

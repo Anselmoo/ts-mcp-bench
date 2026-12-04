@@ -171,7 +171,10 @@ def test_accuracy_by_model_csv_roundtrip(built):
 
 def test_accuracy_by_model_bootstrap_option(run_dir):
     b = _rebuild(run_dir, "accuracy_by_model", ci="bootstrap")
-    assert {r["ci_method"] for r in b.source} == {"bootstrap"}
+    # a cell with every run correct (or wrong) gets the exact interval over runs: the bootstrap would be one point
+    for r in b.source:
+        boundary = int(r["n_correct"]) in (0, int(r["n_runs"]))
+        assert r["ci_method"] == ("clopper-pearson" if boundary else "bootstrap")
 
 
 def test_the_other_data_figures_source_equals_plotted(run_dir):

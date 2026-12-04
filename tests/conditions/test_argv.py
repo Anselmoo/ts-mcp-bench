@@ -54,8 +54,12 @@ def test_render_ts_json_replaces_the_command_in_every_string(tmp_path):
                                     "n": 1.5, "t": True}), encoding="utf-8")
     assert argv.render_ts_json("/bin/mcp", template) == {
         "a": ["/bin/mcp", {"b": "x /bin/mcp y"}, 3, None], "n": 1.5, "t": True}
+    # the shipped config starts the server through the stderr wrapper: sh -c 'exec "$0" 2>>"$1"' <server> <log>
     shipped = argv.render_ts_json("/abs/mcp")
-    assert shipped["mcpServers"]["tanabesugano"]["command"] == "/abs/mcp"
+    assert shipped["mcpServers"]["tanabesugano"]["command"] == "/bin/sh"
+    assert shipped["mcpServers"]["tanabesugano"]["args"] == ["-c", 'exec "$0" 2>>"$1"', "/abs/mcp", "/dev/null"]
+    logged = argv.render_ts_json("/abs/mcp", stderr_log="/w/mcp-stderr.log")
+    assert logged["mcpServers"]["tanabesugano"]["args"][-1] == "/w/mcp-stderr.log"
 
 
 def test_build_argv_takes_an_explicit_turn_limit_and_budget():

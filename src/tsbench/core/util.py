@@ -80,3 +80,12 @@ def use_utf8_streams() -> None:
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             reconfigure(encoding="utf-8")
+
+
+PROBE_FOLDER = "_sandbox_probe"  # the sandbox probe's transcript folder in a run folder
+
+
+def is_probe_folder(name: str) -> bool:
+    """True for the sandbox probe's folder and for an earlier one a new probe set aside (`_sandbox_probe.<stamp>`);
+    neither holds a run's transcript."""
+    return name == PROBE_FOLDER or name.startswith(PROBE_FOLDER + ".")

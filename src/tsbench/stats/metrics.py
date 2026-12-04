@@ -49,15 +49,15 @@ def _is_evaluable(row) -> bool:
     return str(row.get("evaluable", "True")) != "False"
 
 
-def _compute(runs: pathlib.Path, split: str, version: str = "v2"):
+def _compute(runs: pathlib.Path, split: str, version: str | None = None):
     """Score the transcripts, then return (evaluable rows, tables, columns); tables and columns by METRIC_FILES name.
 
     Scoring always runs, so scores.csv and the transcripts-based tables describe the same run set, and every
     transcript is read once (one cache shared by `score_dir`, the tolerance curve and the tool use rows). Runs that
     are not evaluable stay out of every table except the failure taxonomy, as `rates.csv` leaves them out."""
-    from tsbench.score.score import score_dir
+    from tsbench.score.score import score_dir, task_set_of_runs
     from tsbench.tasks import load
-
+    version = version or task_set_of_runs(runs)  # None: the task set of the plan
     sens, tax, tool, desc = _modules()
     cache: dict = {}
     score_dir(runs, split, version=version, transcripts=cache)
@@ -84,7 +84,7 @@ def _compute(runs: pathlib.Path, split: str, version: str = "v2"):
     return rows, tables, columns
 
 
-def _write_all(runs: pathlib.Path, split: str, version: str = "v2"):
+def _write_all(runs: pathlib.Path, split: str, version: str | None = None):
     runs = pathlib.Path(runs)
     rows, tables, columns = _compute(runs, split, version)
     out = runs / "metrics"
@@ -96,7 +96,7 @@ def _write_all(runs: pathlib.Path, split: str, version: str = "v2"):
     return rows, tables, paths
 
 
-def write_metrics(runs, split: str = "pilot", version: str = "v2") -> dict[str, pathlib.Path]:
+def write_metrics(runs, split: str = "pilot", version: str | None = None) -> dict[str, pathlib.Path]:
     """Write the six metric CSVs under <runs>/metrics (scoring the runs first); name -> path."""
     return _write_all(runs, split, version)[2]
 

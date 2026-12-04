@@ -75,12 +75,22 @@ PY
   return "$rc"
 }
 
+# the gateway's /v1/models: their `input` lists decide which models get the image tools in C (not a step: no tsbench)
+GWM=()
+if [ "$FAKE" != 1 ]; then
+  # shellcheck source=/dev/null  # the key file is chosen at run time and never read by shellcheck
+  ( set -a; . "$KEY_FILE"; set +a
+    curl -fsS -H "Authorization: Bearer $GWDG_API_KEY" https://chat-ai.academiccloud.de/v1/models \
+      -o "$OUT/gateway-models.json" ) || { echo "functional_test: could not fetch the gateway's /v1/models" >&2; exit 1; }
+  GWM=(--gateway-models "$OUT/gateway-models.json")
+fi
+
 step tasks-verify "" -- "$TSBENCH" tasks verify
 step sandbox-probe "sandbox-probe/sandbox_probe.json" -- \
   "$TSBENCH" env sandbox --probe ${PROBEFLAG:+"$PROBEFLAG"} $GW --model "$MODEL" --out "$OUT/sandbox-probe"
 step plan-build "plan/plan.jsonl,plan/plan.md" -- \
   "$TSBENCH" plan build --split pilot --models "$MODEL" --conditions C,B,A --effort medium --k 1 \
-  --task-ids "$TASKS" --budget-usd 1000 $GW --out-plan "$OUT/plan/plan.jsonl"
+  --task-ids "$TASKS" --budget-usd 1000 $GW ${GWM[@]+"${GWM[@]}"} --out-plan "$OUT/plan/plan.jsonl"
 step run "runs/README.md,runs/inputs/commands.sh,runs/inputs/hashes.json,runs/inputs/plan.jsonl,runs/MANIFEST.json" -- \
   "$TSBENCH" run --plan "$OUT/plan/plan.jsonl" --out "$OUT/runs" --budget-usd 1000 ${RUNFLAG:+"$RUNFLAG"} $GW
 step score "runs/scores.csv,runs/rates.csv" -- "$TSBENCH" score --runs "$OUT/runs"

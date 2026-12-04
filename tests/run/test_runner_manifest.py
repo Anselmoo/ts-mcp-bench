@@ -19,9 +19,16 @@ from tsbench.conditions import sandbox
 from tsbench.run import inputs, runner, sandbox_probe
 from tsbench.tasks import load
 
+
+def usd(est: dict | None) -> float:
+    """The USD of a cost estimate that must exist."""
+    assert est is not None
+    return float(est["usd"])
+
 HAIKU = "claude-haiku-5-5"
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
-NOT_REQUESTED = {"method": "n/a (condition B not requested)", "reason": None, "container": None, "probe": None}
+NOT_REQUESTED = {"method": "n/a (condition B not requested)", "reason": None, "container": None, "probe": None,
+                 "probe_model": None}
 
 
 @pytest.fixture(autouse=True)
@@ -56,15 +63,33 @@ MANIFEST_KEYS = {
     "tanabesugano_version", "host", "host_source", "platform", "sandbox", "start_time_utc", "end_time_utc", "args",
     "child_path", "sandbox_settings_sha256", "split", "models_requested", "conditions", "effort", "k", "tasks",
     "reported_models", "env_var_names", "counts", "aborted_cells", "flagged_runs", "total_cost_usd",
-    "estimated_cost_usd", "budget_usd", "stopped_by_budget", "stop", "plan_id", "plan_sha256", "plan_file",
+    "estimated_cost_usd", "budget_usd", "budget_plan_usd", "budget_changes", "stopped_by_budget", "budget_stop",
+    "cost_samples", "stop", "plan_id",
+    "plan_sha256",
+    "plan_file",
     "plan_sealed", "tasks_sha256", "pin_drift", "transcripts", "b_stack",
+    # Study 2: the named outcome of every run with a sidecar, the runs without a result by name, and the sidecar count
+    "outcomes", "outcomes_by_condition", "runs_without_result", "sidecars",
+    # the runs whose init check failed and that were started again; the set-aside attempts per model x condition
+    "init_retries", "reruns",
+    # schema 3: the archives' sha256 and, per requested model, the served ids and the time window
+    "archives", "model_windows",
 }
 META_KEYS = {
     "run_id", "model", "condition", "effort", "task_id", "k", "argv", "prompt_via", "exit_code", "wall_time_s",
     "stderr_tail", "env_var_names", "sandbox_method", "retries", "earlier_attempt", "disallowed_tools", "max_turns",
-    "flags", "flag_details", "init_mismatches", "reported_model", "cost_usd", "cost_unknown", "timed_out",
+    "wall_timeout_s", "flags", "flag_details", "init_mismatches", "reported_model", "cost_usd", "cost_unknown",
+    "cost_estimated", "cost_estimate", "timed_out", "ended_utc", "api_models", "effort_applied", "effort_note",
+    "sampling", "thinking_observed",
     "cell_aborted", "claude_version", "started_utc", "plan_id", "prompt_sha256", "system_prompt_sha256", "artifacts",
     "image_sha_match",
+    # Study 2: the named outcome, the archive of the working folder, the private /tmp, the per-run sandbox settings
+    "outcome", "workdir_archive", "workdir_error", "private_tmp", "sandbox_settings_run_sha256",
+    # condition C: the warm-up start of the MCP server right before the run (None for A and B and in a dry run).
+    # Red before the runner wrote it: "AssertionError: ... Extra items in the right set: 'mcp_warmup'"
+    "mcp_warmup",
+    # the attempts that failed the init check and were started again
+    "init_retries",
 }
 
 
@@ -76,7 +101,7 @@ def test_dry_run_manifest_fields(tmp_path, capsys):
     (r,) = plan.runs
     tp = out / HAIKU / "A" / "medium" / f"{r['task_id']}-k1.jsonl"
     assert set(m) == MANIFEST_KEYS
-    assert m["schema"] == 2 and m["finished"] is True and m["interrupted"] is False
+    assert m["schema"] == 3 and m["finished"] is True and m["interrupted"] is False
     assert set(m["claude_version"]) == {"used", "fake", "real"}
     assert m["claude_version"]["used"] == "fake" and m["claude_version"]["fake"] == "fake-0"
     assert m["sandbox"] == NOT_REQUESTED and m["b_stack"] is None
@@ -90,6 +115,7 @@ def test_dry_run_manifest_fields(tmp_path, capsys):
                            "not_run_quota": 0}
     assert m["aborted_cells"] == [] and m["flagged_runs"] == [] and m["stop"] is None
     assert m["total_cost_usd"] == 0.0 and m["budget_usd"] == 7.5 and m["stopped_by_budget"] is False
+    assert m["budget_plan_usd"] == 7.5 and m["budget_changes"] == []
     assert m["plan_id"] == plan.plan_id and m["plan_sha256"] == plan.sha256
     assert m["plan_file"] == "plan.jsonl" and m["plan_sealed"] is False
     assert m["tasks_sha256"] == plan.header["tasks_sha256"]
@@ -97,7 +123,8 @@ def test_dry_run_manifest_fields(tmp_path, capsys):
     assert m["args"]["out"] and m["args"]["dry_run"] is True and list(m["child_path"]) == ["A"]
     # the console: one line per run and the summary
     printed = lines(capsys.readouterr().out)
-    assert printed[-2] == f"[1/1] {r['run_id']} cost=0.0000 spent=0.0000"
+    assert printed[-3] == f"[1/1] {r['run_id']} cost=0.0000 spent=0.0000"
+    assert printed[-2] == "outcomes: result=1; sidecars 1 of 1 planned runs"
     assert printed[-1] == ("done=1 rate_limited=0 skipped=0 aborted=0 not_run_sandbox=0 "
                            "not_run_probe_not_evaluable=0 not_run_budget=0 not_run_quota=0 "
                            f"planned=1 cost=USD 0.0000 manifest={out / 'MANIFEST.json'}")
@@ -221,7 +248,11 @@ def test_plan_resume_with_an_unreadable_manifest_goes_on(tmp_path):
 def test_budget_message(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("FAKE_COST_USD", "0.7")
     dry(tmp_path / "runs", limit=3, budget=1.0)
-    assert "budget reached (spent USD 1.4000 of 1.00); stopping cleanly" in lines(capsys.readouterr().out)
+    assert ("budget reached (spent USD 0.7000 + USD 0.7000 reserved for the next block > 1.00); stopping cleanly at "
+            "a block boundary") in lines(capsys.readouterr().out)
+    monkeypatch.setenv("FAKE_COST_USD", "1.5")
+    dry(tmp_path / "other", limit=3, budget=1.0)
+    assert "budget reached (spent USD 1.5000 of 1.00); stopping cleanly" in lines(capsys.readouterr().out)
 
 
 def test_quota_scope_stops_with_the_message(tmp_path, monkeypatch, capsys):
@@ -245,9 +276,11 @@ def test_abort_cell_message(tmp_path, monkeypatch, capsys):
     m = read(out / "MANIFEST.json")
     (cell,) = m["aborted_cells"]
     assert set(cell) == {"model", "condition", "effort", "first_run", "reasons"}
-    assert cell["first_run"] == plan_runs(out)[0]["run_id"] and m["counts"]["aborted"] == 2
+    first = plan_runs(out)[0]["run_id"]
+    assert cell["first_run"] == first and m["counts"]["aborted"] == 1 and m["counts"]["not_run_init_abort"] == 1
     err = capsys.readouterr().err
-    assert f"ABORT CELL {HAIKU}/A/medium: {'; '.join(cell['reasons'])}\n" in err
+    assert (f"STOP: {first} failed its init check 3 times ({HAIKU}/A/medium: {'; '.join(cell['reasons'])}); the "
+            "invocation stops, --resume continues in the plan order\n") in err
 
 
 def test_interrupt_writes_the_manifest_and_returns_130(tmp_path, monkeypatch, capsys):
@@ -275,6 +308,23 @@ def test_a_crash_keeps_its_exception_when_the_readme_fails(tmp_path, monkeypatch
         dry(out)
     assert read(out / "MANIFEST.json")["finished"] is False
     assert capsys.readouterr().err.endswith("could not write the final manifest or README: disk full\n")
+
+
+def test_a_crash_records_its_exception_and_run_in_the_manifest_stop(tmp_path, monkeypatch, capsys):
+    """A crash says why in `stop`, and the README names it. Red before: the calibration's 20:10 stop left
+    `finished: false`, `interrupted: false` and `stop: null`; here "AssertionError: assert None == {...}"."""
+    def crash(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(runner, "execute_with_retries", crash)
+    out = tmp_path / "runs"
+    with pytest.raises(OSError, match="No space left"):
+        dry(out)
+    m = read(out / "MANIFEST.json")
+    assert m["finished"] is False and m["interrupted"] is False
+    assert m["stop"] == {"reason": "crash", "scope": None, "after_runs": None, "run_id": plan_runs(out)[0]["run_id"],
+                         "error": "OSError: [Errno 28] No space left on device"}
+    readme = (out / "README.md").read_text(encoding="utf-8")
+    assert "stopped by an error (OSError: [Errno 28] No space left on device)" in readme
 
 
 def test_a_readme_failure_without_a_crash_is_raised(tmp_path, monkeypatch):
@@ -324,8 +374,9 @@ def stub_check(monkeypatch, rec, *, reusable=None):
         calls["run"].append((session, out, model, remaining_usd))
         return rec
 
-    def load(out, version, settings_hash, digest, *, auth):
+    def load(out, version, settings_hash, digest, *, auth, model=None):
         calls["load"].append((out, version, settings_hash, digest, auth))
+        calls.setdefault("load_model", []).append(model)
         return reusable
 
     monkeypatch.setattr(sandbox_probe, "run_probe", run_probe)
@@ -334,17 +385,20 @@ def stub_check(monkeypatch, rec, *, reusable=None):
 
 
 def test_sandbox_check_runs_once_with_the_rest_of_the_budget(tmp_path, real_mode, monkeypatch, capsys):
+    monkeypatch.setattr(plan_mod, "condition_order", lambda conds, *a: list(conds))  # A before B: the sequence
     monkeypatch.setenv("FAKE_COST_USD", "0.5")
     rec = {"passed": True, "reasons": [], "cost_usd": 0.25}
     calls = stub_check(monkeypatch, rec)
     assert real(tmp_path, limit=2) == 0
     out = tmp_path / "runs"
     (s,) = real_mode
-    assert [(c[0], c[1], c[2], c[3]) for c in calls["run"]] == [(s, out, sandbox.PROBE_MODEL, 4.5)]
+    # the probe runs before the first block that holds a B run starts (the budget guard reserves that block after it)
+    assert [(c[0], c[1], c[2], c[3]) for c in calls["run"]] == [(s, out, sandbox.PROBE_MODEL, 5.0)]
     expected_load = (out, s.claude_version, s.settings_sha256, DIGEST, "direct")
-    assert calls["load"] == [expected_load, expected_load]  # at the start and before the first B run
+    assert calls["load"] == [expected_load, expected_load]  # at the start and before the first block with B
     m = read(out / "MANIFEST.json")
-    assert m["sandbox"] == {"method": "builtin", "reason": None, "container": None, "probe": rec}
+    assert m["sandbox"] == {"method": "builtin", "reason": None, "container": None, "probe": rec,
+                            "probe_model": sandbox.PROBE_MODEL}
     assert m["b_stack"]["digest"] == DIGEST
     assert m["counts"]["done"] == 4 and m["total_cost_usd"] == pytest.approx(2.25)
     b_meta = read(next(out.glob(f"{HAIKU}/B/medium/*.meta.json")))
@@ -397,38 +451,50 @@ def test_a_sandbox_check_that_is_not_evaluable_holds_b_back(tmp_path, real_mode,
 def test_budget_stop_sorts_the_rest_by_the_sandbox_state(tmp_path, real_mode, monkeypatch, passed, bucket):
     monkeypatch.setenv("FAKE_COST_USD", "1")
     stub_check(monkeypatch, {"passed": passed, "reasons": ["x"], "cost_usd": 0.0})
-    real(tmp_path, limit=3, budget=1.5)
+    real(tmp_path, limit=3, budget=2.0)
     c = read(tmp_path / "runs" / "MANIFEST.json")["counts"]
-    # t1 A runs, t1 B is held back, t2 A runs, then the budget stops t2 B, t3 A and t3 B
+    # t1 A runs, t1 B is held back, t2 A runs (1.0 + the reserve 1.0 <= 2.0), then the budget stops the block of t3
+    # (2.0 + 1.0 > 2.0): t3 A by the budget, t2 B and t3 B by the probe
     assert c["done"] == 2 and c[bucket] == 3 and c["not_run_budget"] == 1
 
 
 def test_budget_used_up_by_the_sandbox_check(tmp_path, real_mode, monkeypatch, capsys):
+    monkeypatch.setattr(plan_mod, "condition_order", lambda conds, *a: list(conds))  # A before B: the sequence
     stub_check(monkeypatch, {"passed": True, "reasons": [], "cost_usd": 5.0})
     assert real(tmp_path, limit=2, budget=5.0) == runner.EX_TEMPFAIL
     m = read(tmp_path / "runs" / "MANIFEST.json")
-    assert m["stopped_by_budget"] is True and m["counts"]["done"] == 1 and m["counts"]["not_run_budget"] == 3
+    # the probe runs before the first block starts and uses the whole budget, so no block starts
+    assert m["stopped_by_budget"] is True and m["counts"]["done"] == 0 and m["counts"]["not_run_budget"] == 4
     assert "budget reached after the sandbox probe; stopping cleanly" in lines(capsys.readouterr().out)
 
 
 # ------------------------------------------------------------------ the command line
 HELP_LINES = [
-    "usage: tsbench run [-h] [--plan PLAN.JSONL] [--split {pilot,confirmatory}] [--models MODELS] "
+    "usage: tsbench run [-h] [--plan PLAN.JSONL] [--split {pilot,confirmatory}] [--task-set {v2,v3}] "
+    "[--models MODELS] "
     "[--conditions CONDITIONS] [--effort {low,medium,high,xhigh,max}] [--k K] [--budget-usd BUDGET_USD] "
-    "[--per-call-usd PER_CALL_USD] --out OUT [--dry-run] [--resume] [--limit LIMIT] [--gateway] "
-    "[--i-have-preregistered DOI] [--b-venv DIR]",
+    "[--cost-samples RUNS [RUNS ...]] [--per-call-usd PER_CALL_USD] --out OUT [--dry-run] [--resume] "
+    "[--limit LIMIT] [--gateway] [--gateway-models FILE] "
+    "[--i-have-preregistered DOI] [--sealed-plan PLAN.SEALED.JSON] [--b-venv DIR]",
     "Run the benchmark.",
     "--plan PLAN.JSONL execute this run plan; it replaces --split/--models/--conditions/--effort/--k/--limit",
     "--models MODELS comma list of full model ids",
     "--conditions CONDITIONS comma list from A,B,C",
     "--k K repetitions per task x model x condition",
-    "--budget-usd BUDGET_USD run-set guard: no run is STARTED once the spent total reaches it; a running call is "
-    "never cut",
-    "--per-call-usd PER_CALL_USD optional cap for one call (--max-budget-usd); off by default",
+    "--budget-usd BUDGET_USD run-set guard: no block (k x task x model x effort) is STARTED unless the spent total "
+    "plus the block's estimated p90 cost stays within it; a started block and a running call are never cut",
+    "--cost-samples RUNS [RUNS ...] run sets (pilot, calibration) whose scores.csv give each model x condition its "
+    "p90 cost before this run set has booked one; required for confirmatory",
+    "--per-call-usd PER_CALL_USD optional cap for one call (--max-budget-usd); off by default; refused for "
+    "confirmatory",
     "--dry-run use the fake claude; no cost",
     "--limit LIMIT first N tasks of the split",
     "--gateway use ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN",
+    "--gateway-models FILE flags form with --gateway: a snapshot of the gateway's /v1/models (its JSON); decides which "
+    "models are text-only in condition C (a plan file records it instead)",
     "--i-have-preregistered DOI",
+    "--sealed-plan PLAN.SEALED.JSON confirmatory only: the sealed header deposited with the preregistration; its DOI "
+    "and plan_id must equal --i-have-preregistered and the plan_id of --plan",
     "--b-venv DIR venv of condition B (default: $TSBENCH_B_VENV, else ~/.cache/tsbench/venv-B); created from "
     "data/conditions/b-stack.txt if missing",
 ]
@@ -494,11 +560,16 @@ IMAGE_TOOLS = ["mcp__tanabesugano__ts_plot_png", "mcp__tanabesugano__ts_emit_png
 SONNET = "claude-sonnet-5-5"
 
 
-def make_plan(path, *, models=(HAIKU,), conds=("A",), efforts=("medium",), limit=1, gateway=False, pins=None):
+def make_plan(path, *, models=(HAIKU,), conds=("A",), efforts=("medium",), limit=1, gateway=False, pins=None,
+              task_set="v2", gateway_models=None):
     """A clear plan built in memory and written to `path`."""
     spec = {"split": "pilot", "models": list(models), "conditions": list(conds), "efforts": list(efforts), "k": 1,
             "budget_usd": 1.0, "limit": limit, "gateway": gateway}
-    plan = plan_mod.build_plan(load("pilot")[:limit], spec, pins=plan_mod.live_pins(None) if pins is None else pins)
+    if task_set != "v2":
+        spec["task_set"] = task_set
+    tasks = load("pilot") if task_set == "v2" else load("pilot", task_set)
+    plan = plan_mod.build_plan(tasks[:limit], spec, pins=plan_mod.live_pins(None) if pins is None else pins,
+                               gateway_models=gateway_models)
     plan_mod.write_plan(plan, path, markdown=False)
     return plan
 
@@ -520,7 +591,7 @@ def stub_runs(monkeypatch, outcome_for) -> list[dict]:
     """`execute_with_retries` returns `outcome_for(call)`; each call is recorded with the manifest as it is on disk."""
     calls: list[dict] = []
 
-    def fake(argv, prompt, env, transcript, cond, model, *, timeout_s, disallowed):
+    def fake(argv, prompt, env, transcript, cond, model, *, timeout_s, disallowed, **kw):
         transcript = pathlib.Path(transcript)
         transcript.parent.mkdir(parents=True, exist_ok=True)
         transcript.write_text("{}\n", encoding="utf-8")
@@ -632,7 +703,7 @@ def test_a_real_run_records_the_real_claude_and_no_fake_switches(tmp_path, real_
     assert real(tmp_path, conds="A") == 0
     out = tmp_path / "runs"
     m = read(out / "MANIFEST.json")
-    assert m["claude_version"] == {"used": "real", "real": "fake-0"}
+    assert {k: m["claude_version"][k] for k in ("used", "real")} == {"used": "real", "real": "fake-0"}
     assert "FAKE_SEED" not in m["env_var_names"]
     assert "FAKE_COST_USD" not in (out / "inputs" / "commands.sh").read_text(encoding="utf-8")
 
@@ -657,7 +728,7 @@ def test_a_real_plan_run_compares_its_pins_with_the_live_session(tmp_path, real_
     assert [d for d in drift if d["pin"] == "sandbox_settings_sha256"] == []
 
 
-@pytest.mark.parametrize("extra, model, auth", [(("--gateway",), SONNET, "gateway"),
+@pytest.mark.parametrize("extra, model, auth", [(("--gateway",), runner.GATEWAY_PROBE_MODELS[0], "gateway"),
                                                 ((), sandbox.PROBE_MODEL, "direct")], ids=["gateway", "direct"])
 def test_the_probe_model_and_auth_follow_the_gateway(tmp_path, real_mode, monkeypatch, extra, model, auth):
     calls = stub_check(monkeypatch, {"passed": True, "reasons": [], "cost_usd": 0.0})
@@ -666,9 +737,12 @@ def test_the_probe_model_and_auth_follow_the_gateway(tmp_path, real_mode, monkey
     assert runner.main(argv) == 0
     assert [c[2] for c in calls["run"]] == [model] and sandbox.PROBE_MODEL != SONNET
     assert [c[4] for c in calls["load"]] == [auth, auth]
+    # reuse: a gateway run set asks for a record of its fixed probe model, the direct API for any model's record
+    reuse = runner.GATEWAY_PROBE_MODELS[0] if auth == "gateway" else None
+    assert calls["load_model"] == [reuse, reuse]
 
 
-SMALL, CAPABLE = "gwdg-llama-3.1-8b", "gwdg-qwen3.5-397b"
+SMALL, CAPABLE = "qwen3-30b-a3b-instruct-2507", "qwen3-coder-next"
 
 
 @pytest.mark.parametrize("models", [(SMALL, CAPABLE), (CAPABLE, SMALL)], ids=["small-first", "capable-first"])
@@ -677,16 +751,16 @@ def test_the_gateway_probe_does_not_depend_on_the_order_of_the_models(tmp_path, 
     argv = ["--split", "pilot", "--models", ",".join(models), "--conditions", "A,B", "--effort", "medium", "--k", "1",
             "--limit", "1", "--budget-usd", "5", "--out", str(tmp_path / "runs"), "--gateway"]
     assert runner.main(argv) == 0
-    assert [c[2] for c in calls["run"]] == [CAPABLE]
+    assert [c[2] for c in calls["run"]] == [runner.GATEWAY_PROBE_MODELS[0]]
 
 
-def test_the_gateway_probe_of_models_that_are_not_known_as_capable_is_the_first_by_name(tmp_path, real_mode,
-                                                                                         monkeypatch):
+def test_the_gateway_probe_model_is_not_taken_from_the_plan(tmp_path, real_mode, monkeypatch):
     calls = stub_check(monkeypatch, {"passed": True, "reasons": [], "cost_usd": 0.0})
     argv = ["--split", "pilot", "--models", "zz-model,aa-model", "--conditions", "A,B", "--effort", "medium",
             "--k", "1", "--limit", "1", "--budget-usd", "5", "--out", str(tmp_path / "runs"), "--gateway"]
     assert runner.main(argv) == 0
-    assert [c[2] for c in calls["run"]] == ["aa-model"]
+    assert [c[2] for c in calls["run"]] == [runner.GATEWAY_PROBE_MODELS[0]]
+    assert read(tmp_path / "runs" / "MANIFEST.json")["sandbox"]["probe_model"] == runner.GATEWAY_PROBE_MODELS[0]
 
 
 # ------------------------------------------------------------------ one run, its call and its records
@@ -696,9 +770,18 @@ def test_a_run_gets_the_wall_timeout_and_its_seed_while_the_manifest_says_unfini
     assert dry(out) == 0
     (call,) = calls
     (r,) = plan_runs(out)
-    assert call["timeout_s"] == runner.WALL_TIMEOUT_S == 900
+    assert call["timeout_s"] == r["wall_timeout_s"] == 1800
     assert call["env"]["FAKE_SEED"] == r["run_id"]
     assert call["manifest"]["finished"] is False and read(out / "MANIFEST.json")["finished"] is True
+    assert read(runner.meta_path(runner.transcript_path(out, HAIKU, "A", "medium", r["task_id"], 1)))[
+        "wall_timeout_s"] == 1800
+
+
+def test_a_plan_record_without_a_wall_limit_runs_at_the_old_900_s():
+    """Plans built before the limit was recorded ran at 900 s; such a record keeps that limit, it never reads as 1800.
+    Observed red against 5a32515: AttributeError: module 'tsbench.run.runner' has no attribute 'wall_timeout_of'."""
+    assert runner.wall_timeout_of({"condition": "B"}) == runner.LEGACY_WALL_TIMEOUT_S == 900
+    assert runner.wall_timeout_of({"condition": "B", "wall_timeout_s": 1800}) == 1800
 
 
 def test_an_aborted_run_records_every_reason_with_placeholders(tmp_path, monkeypatch, console, capsys):
@@ -719,9 +802,11 @@ def test_an_aborted_run_records_every_reason_with_placeholders(tmp_path, monkeyp
     readme = (out / "README.md").read_text(encoding="utf-8")
     assert f"({HAIKU}/A/medium: init names <OUT>/x; the model differs)" in readme
     std = capsys.readouterr()
-    assert f"ABORT CELL {HAIKU}/A/medium: init names {out}/x; the model differs\n" in std.err
+    stop = (f"STOP: {r['run_id']} failed its init check 3 times ({HAIKU}/A/medium: init names {out}/x; the model "
+            "differs); the invocation stops, --resume continues in the plan order")
+    assert stop + "\n" in std.err
     assert f"[1/1] {r['run_id']} cost=0.0000 spent=0.0000 flags=cost_unknown,no_result_event" in lines(std.out)
-    assert f"ABORT CELL {HAIKU}/A/medium: init names {out}/x; the model differs" in flushed(console)
+    assert stop in flushed(console)
 
 
 def test_a_run_that_timed_out_is_flagged_timeout(tmp_path, monkeypatch):
@@ -744,7 +829,8 @@ def test_condition_c_gets_its_mcp_config_and_its_flags(tmp_path, monkeypatch):
     (r,) = plan_runs(out)
     meta = meta_of(out, r)
     assert meta["flags"] == ["c_no_mcp_call"]
-    assert meta["argv"][meta["argv"].index("--mcp-config") + 1] == "<CFG>/ts.json"
+    # the run's own MCP config, whose stderr wrapper writes into the run's folder
+    assert re.fullmatch(r"<CFG>/run-tsbench-run-\w+/ts\.json", meta["argv"][meta["argv"].index("--mcp-config") + 1])
 
 
 def test_a_rate_limited_run_is_counted_in_the_progress_line(tmp_path, monkeypatch, capsys):
@@ -776,17 +862,46 @@ def test_the_plan_record_decides_the_blocked_tools_and_the_turns(tmp_path, monke
 
 
 def test_a_plan_record_without_the_optional_fields_gets_the_live_rules(tmp_path, monkeypatch):
-    """A record without `disallowed_tools` and `answer_schema_sha256`: the live rule blocks the image tools of a
-    text-only gateway model in C, and the missing schema hash is not a mismatch."""
+    """A record without `disallowed_tools` and `answer_schema_sha256`: the live rule blocks nothing in C on the direct
+    API, and the missing schema hash is not a mismatch."""
     path = tmp_path / "plan.jsonl"
-    plan = make_plan(path, models=("qwen3.8-27b",), conds=("C",), gateway=True)
+    plan = make_plan(path, models=(HAIKU,), conds=("C",))
     for key in ("disallowed_tools", "answer_schema_sha256"):
         del plan.runs[0][key]
     monkeypatch.setattr(plan_mod, "load_plan", lambda p: plan)
     calls = stub_runs(monkeypatch, answered)
     assert runner.main(["--plan", str(path), "--out", str(tmp_path / "runs"), "--dry-run"]) == 0
     (call,) = calls
-    assert call["disallowed"] == IMAGE_TOOLS
+    assert call["disallowed"] == []
+
+
+def test_a_gateway_c_record_without_disallowed_tools_is_refused(tmp_path, monkeypatch, capsys):
+    """Through the gateway the live rule needs the /v1/models snapshot, which a run record does not carry: a C record
+    without `disallowed_tools` is refused before any run starts."""
+    path = tmp_path / "plan.jsonl"
+    plan = make_plan(path, models=("qwen3-coder-next",), conds=("C",), gateway=True,
+                     gateway_models={"sha256": "0" * 64, "inputs": {"qwen3-coder-next": ["text"]}})
+    assert plan.runs[0]["disallowed_tools"] == IMAGE_TOOLS
+    del plan.runs[0]["disallowed_tools"]
+    monkeypatch.setattr(plan_mod, "load_plan", lambda p: plan)
+    calls = stub_runs(monkeypatch, answered)
+    with pytest.raises(SystemExit) as e:
+        runner.main(["--plan", str(path), "--out", str(tmp_path / "runs"), "--dry-run"])
+    assert e.value.code == 2 and calls == [] and "no /v1/models snapshot" in capsys.readouterr().err
+
+
+def test_a_v3_plan_records_task_set_v3_in_the_manifest_args(tmp_path, monkeypatch):
+    """`args.task_set` comes from the plan, as split, models and k do. Red before: the calibration MANIFEST.json said
+    "task_set": "v2" (the flags default of `tsbench run`) for a v3 plan; here "AssertionError: assert 'v2' == 'v3'"."""
+    out = tmp_path / "runs"
+    out.mkdir()
+    spec = {"split": "pilot", "models": [HAIKU], "conditions": ["A"], "efforts": ["medium"], "k": 1,
+            "budget_usd": 1.0, "limit": 1, "task_set": "v3"}
+    plan = plan_mod.build_plan(load("pilot", "v3")[:1], spec, pins=plan_mod.live_pins(None))
+    plan_mod.write_plan(plan, out / "in.jsonl", markdown=False)
+    stub_runs(monkeypatch, answered)
+    assert runner.main(["--plan", str(out / "in.jsonl"), "--out", str(out), "--dry-run"]) == 0
+    assert read(out / "MANIFEST.json")["args"]["task_set"] == "v3"
 
 
 def test_a_plan_with_two_of_everything_is_recorded_as_given(tmp_path, monkeypatch):
@@ -886,8 +1001,8 @@ def test_resume_refuses_finished_runs_made_with_another_turn_limit(tmp_path, mon
     (r,) = plan_runs(out)
     monkeypatch.setitem(conditions.MAX_TURNS, "A", 7)
     err = _resume_refused(out, capsys)
-    assert f"--resume: {r['run_id']}: finished with max_turns 15, the plan has 7" in err
-    assert meta_of(out, r)["max_turns"] == 15  # nothing was sampled again
+    assert f"--resume: {r['run_id']}: finished with max_turns 40, the plan has 7" in err
+    assert meta_of(out, r)["max_turns"] == 40  # nothing was sampled again
 
 
 @pytest.mark.parametrize("field", ["prompt_sha256", "system_prompt_sha256"])
@@ -1132,7 +1247,9 @@ def test_a_run_aborted_after_its_init_is_charged_the_per_call_cap(tmp_path, monk
     (r,) = plan_runs(out)
     meta = meta_of(out, r)
     assert meta["cell_aborted"] is True and meta["cost_unknown"] is True and meta["cost_usd"] == 1.5
-    assert read(out / "MANIFEST.json")["total_cost_usd"] == 1.5
+    # three attempts, each charged the cap: the two that were started again and the last one
+    assert [a["cost_usd"] for a in meta["init_retries"]] == [1.5, 1.5]
+    assert read(out / "MANIFEST.json")["total_cost_usd"] == 4.5
 
 
 def test_resume_keeps_counting_the_per_call_charge_of_an_init_aborted_attempt(tmp_path, monkeypatch):
@@ -1144,9 +1261,10 @@ def test_resume_keeps_counting_the_per_call_charge_of_an_init_aborted_attempt(tm
         assert dry(out, extra=("--per-call-usd", "1.5")) == 1
     monkeypatch.setenv("FAKE_COST_USD", "0.3")
     assert dry(out, extra=("--resume", "--per-call-usd", "1.5")) == 0
-    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(1.8)  # 1.5 aborted attempt + 0.3 re-run
+    # 3 x 1.5 for the aborted attempts + 0.3 re-run
+    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(4.8)
     assert dry(out, extra=("--resume", "--per-call-usd", "1.5")) == 0  # nothing to run: the total must not shrink
-    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(1.8)
+    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(4.8)
 
 
 def test_a_killed_rerun_of_an_init_aborted_cell_does_not_book_the_aborted_charge_twice(tmp_path, monkeypatch):
@@ -1162,9 +1280,10 @@ def test_a_killed_rerun_of_an_init_aborted_cell_does_not_book_the_aborted_charge
     tp.write_text(json.dumps({"type": "system", "subtype": "init"}) + "\n", encoding="utf-8")  # the killed rerun
     monkeypatch.setenv("FAKE_COST_USD", "0.3")
     assert dry(out, extra=("--resume", "--per-call-usd", "1.5")) == 0
-    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(1.8)  # 1.5 aborted attempt + 0.3 re-run
+    # 3 x 1.5 for the aborted attempts + 0.3 re-run
+    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(4.8)
     assert dry(out, extra=("--resume", "--per-call-usd", "1.5")) == 0  # nothing to run: the total stays
-    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(1.8)
+    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(4.8)
 
 def test_a_429_on_the_rerun_of_an_init_aborted_cell_does_not_book_the_aborted_charge_twice(tmp_path, monkeypatch):
     """The rerun of an aborted cell that meets HTTP 429 sets its limited attempt aside with its sidecar; the stale
@@ -1179,9 +1298,9 @@ def test_a_429_on_the_rerun_of_an_init_aborted_cell_does_not_book_the_aborted_ch
         mp.setenv("FAKE_429_FIRST", "1")
         mp.setenv("FAKE_429_STATE", str(tmp_path / "count"))
         assert dry(out, extra=("--resume", "--per-call-usd", "1.5")) == 0
-    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(1.8)
+    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(4.8)
     assert dry(out, extra=("--resume", "--per-call-usd", "1.5")) == 0  # nothing to run: the total stays
-    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(1.8)
+    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(4.8)
 
 
 def test_a_paid_error_left_at_the_normal_path_counts_before_the_budget_guard(tmp_path, monkeypatch):
@@ -1252,13 +1371,14 @@ def test_a_context_overflow_is_scored_wrong_and_not_run_again(tmp_path, monkeypa
     task = {t["id"]: t for t in load("pilot")}[r["task_id"]]
     assert taxonomy.failure_category(row, task) == "context_overflow"
 
-def test_a_budget_stop_counts_the_runs_of_an_aborted_cell_as_aborted(tmp_path, monkeypatch):
+def test_an_init_stop_comes_before_the_budget_and_counts_the_rest_as_not_run(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_BAD_INIT", "1")
     out = tmp_path / "runs"
-    # t1/A aborts its cell and is charged the cap (1.0): the budget stops before t1/C; t2/A and t3/A are aborted
+    # the first run fails its init check three times, each attempt charged the cap (1.0): the invocation stops there,
+    # inside its block, and every other entry is not_run with the reason init_abort_stop, none for the budget
     assert dry(out, conds="A,C", limit=3, budget=1.0, extra=("--per-call-usd", "1")) == 1
     c = read(out / "MANIFEST.json")["counts"]
-    assert (c["aborted"], c["not_run_budget"], c["done"]) == (3, 3, 0)
+    assert (c["aborted"], c["not_run_init_abort"], c["not_run_budget"], c["done"]) == (1, 5, 0, 0)
 
 
 def test_the_total_cost_is_rounded_to_six_decimals(tmp_path, monkeypatch):
@@ -1299,7 +1419,11 @@ def test_resume_rebuilds_the_sidecar_of_a_run_that_ended_in_a_result_without_one
     for sc in sidecars:
         now, old = read(sc), before[sc]
         assert now["sidecar_rebuilt"] is True
-        for key in ("run_id", "model", "condition", "effort", "task_id", "k", "argv", "flags", "flag_details",
+        # the rebuilt argv names the session's config files: the run's own folder of the first pass is gone
+        per_run = re.compile(r"<CFG>/run-tsbench-run-\w+/")
+        assert [per_run.sub("<CFG>/", a) for a in old["argv"]] == now["argv"]
+        assert now["outcome"] == old["outcome"] == "result"
+        for key in ("run_id", "model", "condition", "effort", "task_id", "k", "flags", "flag_details",
                     "init_mismatches", "reported_model", "cost_usd", "cost_unknown", "disallowed_tools", "max_turns",
                     "plan_id", "prompt_sha256", "system_prompt_sha256", "artifacts", "image_sha_match",
                     "env_var_names", "claude_version"):
@@ -1405,14 +1529,65 @@ def test_model_ids_are_refused_before_the_tasks_are_loaded(tmp_path, capsys, mon
     assert capsys.readouterr().err == "runner: 'haiku' is an alias; give the full model id (e.g. claude-haiku-5-5)\n"
 
 
-def confirmatory_plan(tmp_path, monkeypatch):
-    """A one-run plan of pilot tasks whose header says confirmatory (no confirmatory task is read)."""
+PREREG_DOI = "10.1234/abc"
+
+
+def write_sealed_header(plan, path, *, doi=PREREG_DOI, plan_id=None) -> pathlib.Path:
+    """The sealed header of `plan` as the preregistration deposits it: `preregistration_doi` names the deposit."""
+    header = {**plan.header, "sealed": True, "preregistration_doi": doi}
+    if plan_id is not None:
+        header["plan_id"] = plan_id
+    path.write_text(plan_mod.canonical(header) + "\n", encoding="utf-8")
+    return path
+
+
+def confirmatory_plan(tmp_path, monkeypatch, *, conds=("A",), task_set="v2"):
+    """A one-run plan of pilot tasks whose header says confirmatory (no confirmatory task is read), with the sealed
+    header that the preregistration deposited."""
     path = tmp_path / "plan.jsonl"
-    plan = make_plan(path)
+    plan = make_plan(path, conds=conds, task_set=task_set)
     plan.header["spec"]["split"] = "confirmatory"
-    monkeypatch.setattr(plan_mod, "load_plan", lambda p: plan)
-    monkeypatch.setattr(inputs, "_split_task_ids", lambda split: None)
-    return ["--plan", str(path), "--out", str(tmp_path / "runs"), "--dry-run", "--i-have-preregistered", "10.1234/abc"]
+    plan.header["preregistration_doi"] = PREREG_DOI
+    (tmp_path / "deposit").mkdir(exist_ok=True)
+    sealed = write_sealed_header(plan, tmp_path / "deposit" / plan_mod.SEALED_NAME)
+    real_load = plan_mod.load_plan
+    monkeypatch.setattr(plan_mod, "load_plan", lambda p: plan if pathlib.Path(p) == path else real_load(p))
+    monkeypatch.setattr(inputs, "_split_task_ids", lambda split, *version: None)
+    monkeypatch.setattr(runner, "tree_status", lambda repo=None: [])  # a clean tree, whatever the checkout is
+    costs = tmp_path / "deposit" / "costs"  # the earlier costs a confirmatory run reserves from
+    costs.mkdir(exist_ok=True)
+    cells = sorted({(r["model"], r["condition"]) for r in plan.runs})
+    (costs / "scores.csv").write_text("model,condition,class,cost_usd\n" + "".join(
+        f"{m},{c},any,0.001\n" for m, c in cells), encoding="utf-8")
+    return ["--plan", str(path), "--out", str(tmp_path / "runs"), "--dry-run", "--i-have-preregistered", PREREG_DOI,
+            "--sealed-plan", str(sealed), "--cost-samples", str(costs)]
+
+
+@pytest.mark.parametrize("status", [["?? ts-mcp-bench.code-workspace", " M src/x.py"], None],
+                         ids=["dirty", "no-git-answer"])
+def test_a_confirmatory_run_refuses_a_dirty_working_tree(tmp_path, monkeypatch, capsys, status):
+    """A confirmatory run starts only from a clean working tree (`git status --porcelain` empty, untracked files
+    included), so its manifest says git_dirty: no; when git gives no answer it refuses too. Nothing is written.
+    Observed red against f3c5b92: AttributeError: <module 'tsbench.run.runner' from '.../runner.py'> has no attribute
+    'tree_status'."""
+    argv = confirmatory_plan(tmp_path, monkeypatch)
+    monkeypatch.setattr(plan_mod, "check_pins", lambda planned, live: [])
+    monkeypatch.setattr(runner, "tree_status", lambda repo=None: status)
+    with pytest.raises(SystemExit) as e:
+        runner.main(argv)
+    assert e.value.code == 2 and not (tmp_path / "runs").exists()
+    err = capsys.readouterr().err
+    assert "clean working tree" in err
+    if status:
+        assert "2 path(s): ?? ts-mcp-bench.code-workspace,  M src/x.py" in err
+
+
+def test_a_pilot_run_goes_on_with_a_dirty_tree_and_records_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "tree_status", lambda repo=None: ["?? x"])
+    monkeypatch.setattr(runner, "git_output", lambda repo, *args: "abc123" if args[0] == "rev-parse" else "?? x")
+    out = tmp_path / "runs"
+    assert dry(out) == 0
+    assert read(out / "MANIFEST.json")["git_dirty"] == "yes"
 
 
 def test_confirmatory_drift_names_every_pin(tmp_path, monkeypatch, capsys):
@@ -1437,11 +1612,105 @@ def test_a_confirmatory_manifest_records_only_the_number_of_tasks(tmp_path, monk
     assert m["tasks"] == 1 and m["plan_sealed"] is True and m["plan_file"] is None
 
 
+def confirmatory_refusal(capsys, argv) -> str:
+    with pytest.raises(SystemExit) as e:
+        runner.main(argv)
+    assert e.value.code == 2
+    return capsys.readouterr().err
+
+
+def test_the_flags_form_is_refused_for_a_confirmatory_run(tmp_path, monkeypatch, capsys):
+    """Only a plan file can run the confirmatory split: the flags form would build its own plan, outside the sealed
+    one that was deposited, with any conditions it is given. Red before the fix: the flags form ran C_named under
+    `split: confirmatory` with "see 10.1234/fake" as the DOI ("Failed: DID NOT RAISE <class 'SystemExit'>")."""
+    monkeypatch.setattr(runner, "tree_status", lambda repo=None: [])
+    argv = ["--split", "confirmatory", "--task-set", "v3", "--models", HAIKU, "--conditions", "A,C_named",
+            "--effort", "medium", "--k", "1", "--budget-usd", "1", "--limit", "1", "--out", str(tmp_path / "runs"),
+            "--dry-run", "--i-have-preregistered", PREREG_DOI]
+    err = confirmatory_refusal(capsys, argv)
+    assert err == ("runner: a preregistered plan holds no exploratory condition: C_named\n")
+    argv[argv.index("A,C_named")] = "A"
+    err = confirmatory_refusal(capsys, argv)
+    assert err == ("runner: a confirmatory run needs --plan (the clear plan) and --sealed-plan (the sealed header "
+                   "deposited with the preregistration); the flags form is refused for the confirmatory split\n")
+    assert not (tmp_path / "runs").exists()
+
+
+def test_a_doi_must_be_the_whole_value(tmp_path, monkeypatch, capsys):
+    """Red before the fix: "see 10.1234/fake" passed the shape check, which searched inside the value."""
+    argv = confirmatory_plan(tmp_path, monkeypatch)
+    argv[argv.index(PREREG_DOI)] = "see 10.1234/fake"
+    assert "needs --i-have-preregistered <DOI>" in confirmatory_refusal(capsys, argv)
+
+
+def test_a_confirmatory_plan_with_c_named_is_refused(tmp_path, monkeypatch, capsys):
+    """Red before the fix (run without --sealed-plan, which the old parser did not know): the plan form never passed
+    its conditions to the guard, and the run ended with "AssertionError: assert 0 == 99" (exit status 0)."""
+    argv = confirmatory_plan(tmp_path, monkeypatch, conds=("A", "C_named"), task_set="v3")
+    monkeypatch.setattr(plan_mod, "check_pins", lambda planned, live: [])
+    err = confirmatory_refusal(capsys, argv)
+    assert err == "runner: a preregistered plan holds no exploratory condition: C_named\n"
+    assert not (tmp_path / "runs").exists()
+
+
+def test_a_confirmatory_plan_needs_the_deposited_sealed_header(tmp_path, monkeypatch, capsys):
+    """Red before the fix: "error: unrecognized arguments: --sealed-plan"."""
+    argv = confirmatory_plan(tmp_path, monkeypatch)
+    cut = argv.index("--sealed-plan")
+    err = confirmatory_refusal(capsys, argv[:cut] + argv[cut + 2:])
+    assert err == ("runner: a confirmatory run needs --sealed-plan, the sealed header deposited with the "
+                   "preregistration\n")
+
+
+@pytest.mark.parametrize("what", ["doi", "plan_id", "clear"])
+def test_the_sealed_header_must_name_the_doi_and_the_plan_id(tmp_path, monkeypatch, capsys, what):
+    """The deposited sealed header names the preregistration DOI and the plan_id; both must equal what this invocation
+    runs (the plan_id recomputed from the clear plan's run records). Red before the fix: "error: unrecognized
+    arguments: --sealed-plan"."""
+    argv = confirmatory_plan(tmp_path, monkeypatch)
+    sealed = pathlib.Path(argv[argv.index("--sealed-plan") + 1])
+    plan = plan_mod.load_plan(argv[argv.index("--plan") + 1])
+    if what == "doi":
+        write_sealed_header(plan, sealed, doi="10.1234/other")
+        want = ("runner: the sealed plan names the preregistration 10.1234/other, --i-have-preregistered gives "
+                f"{PREREG_DOI}\n")
+    elif what == "plan_id":
+        write_sealed_header(plan, sealed, plan_id="0" * 64)
+        want = (f"runner: the sealed plan has plan_id {'0' * 64}, the clear plan's run records give "
+                f"{plan_mod.plan_id_of(plan.runs)}\n")
+    else:
+        argv[argv.index("--sealed-plan") + 1] = argv[argv.index("--plan") + 1]
+        want = f"runner: --sealed-plan {argv[argv.index('--plan') + 1]} is not a sealed plan\n"
+    assert confirmatory_refusal(capsys, argv) == want
+    assert not (tmp_path / "runs").exists()
+
+
+def test_a_confirmatory_run_refuses_a_per_call_cap(tmp_path, monkeypatch, capsys):
+    """A per-call cap shrinks with the rest of the budget, and a call it cuts ends in `error_max_budget_usd`, which
+    counts as done and is scored wrong: late and costly runs would lose more often. Red before the fix: the run
+    finished ("Failed: DID NOT RAISE <class 'SystemExit'>")."""
+    argv = confirmatory_plan(tmp_path, monkeypatch)
+    monkeypatch.setattr(plan_mod, "check_pins", lambda planned, live: [])
+    err = confirmatory_refusal(capsys, [*argv, "--per-call-usd", "0.5"])
+    assert err == ("runner: --per-call-usd is refused for a confirmatory run: a call cut by the cap ends in "
+                   "error_max_budget_usd and would be scored as a wrong answer\n")
+    assert not (tmp_path / "runs").exists()
+
+
+def test_sealed_plan_is_for_a_confirmatory_run_only(tmp_path, capsys):
+    path = tmp_path / "plan.jsonl"
+    plan = make_plan(path)
+    sealed = write_sealed_header(plan, tmp_path / plan_mod.SEALED_NAME)
+    err = confirmatory_refusal(capsys, ["--plan", str(path), "--out", str(tmp_path / "runs"), "--dry-run",
+                                        "--sealed-plan", str(sealed)])
+    assert err == "runner: --sealed-plan is for the confirmatory split only\n"
+
+
 def run_plan_recording_the_system_prompt(tmp_path, monkeypatch, plan, extra=()):
     """Run `plan` (a written plan file); returns the system prompt text the model got, per call."""
     seen: list[str] = []
 
-    def fake(argv, prompt, env, transcript, cond, model, *, timeout_s, disallowed):
+    def fake(argv, prompt, env, transcript, cond, model, *, timeout_s, disallowed, **kw):
         seen.append(pathlib.Path(argv[argv.index("--system-prompt-file") + 1]).read_text(encoding="utf-8"))
         transcript = pathlib.Path(transcript)
         transcript.parent.mkdir(parents=True, exist_ok=True)
@@ -1486,13 +1755,15 @@ def test_a_prompt_file_that_is_gone_does_not_matter_the_plan_holds_the_text(tmp_
 def test_every_line_of_a_dry_run_is_flushed(tmp_path, console):
     assert dry(tmp_path / "runs") == 0
     printed = flushed(console)
-    assert printed[-2].startswith("[1/1] ") and printed[-1].startswith("done=1 rate_limited=0 skipped=0 ")
+    assert printed[-3].startswith("[1/1] ") and printed[-1].startswith("done=1 rate_limited=0 skipped=0 ")
+    assert printed[-2] == "outcomes: result=1; sidecars 1 of 1 planned runs"  # H-0c: every outcome by name
 
 
 def test_the_budget_line_is_flushed(tmp_path, monkeypatch, console):
     monkeypatch.setenv("FAKE_COST_USD", "0.7")
     dry(tmp_path / "runs", limit=3, budget=1.0)
-    assert "budget reached (spent USD 1.4000 of 1.00); stopping cleanly" in flushed(console)
+    assert ("budget reached (spent USD 0.7000 + USD 0.7000 reserved for the next block > 1.00); stopping cleanly at "
+            "a block boundary") in flushed(console)
 
 
 def test_the_interrupt_line_is_flushed(tmp_path, monkeypatch, console):
@@ -1561,11 +1832,11 @@ def test_a_budget_stop_after_an_aborted_run_counts_the_finished_runs_as_skipped(
     for r in (first, second):  # t1/A and t1/C are open again; t2/A and t2/C stay finished
         (out / HAIKU / r["condition"] / "medium" / f"{r['task_id']}-k1.jsonl").unlink()
     monkeypatch.setenv("FAKE_BAD_INIT", "1")
-    # t1/A aborts its cell and is charged the cap (1.0): the budget stops before t1/C. The finished t2/A is skipped,
-    # not "aborted", although its cell aborted in this invocation
+    # the first open run fails its init check three times and stops the invocation: the other open run of t1 is
+    # not_run, and the finished t2/A and t2/C are skipped, not "aborted"
     assert dry(out, conds="A,C", limit=2, budget=1.0, extra=("--resume", "--per-call-usd", "1")) == 1
     c = read(out / "MANIFEST.json")["counts"]
-    assert (c["skipped"], c["aborted"], c["not_run_budget"]) == (2, 1, 1)
+    assert (c["skipped"], c["aborted"], c["not_run_init_abort"], c["not_run_budget"]) == (2, 1, 1, 0)
 
 
 # ------------------------------------------------------------------ two invocations on one run folder
@@ -1662,7 +1933,7 @@ def test_a_run_stopped_by_the_budget_does_not_exit_0(tmp_path, monkeypatch, caps
     out = tmp_path / "runs"
     assert dry(out, limit=3, budget=1.0) == runner.EX_TEMPFAIL  # the matrix is cut: --resume with a larger budget
     m = read(out / "MANIFEST.json")
-    assert m["stopped_by_budget"] is True and m["counts"]["not_run_budget"] == 1
+    assert m["stopped_by_budget"] is True and m["counts"]["not_run_budget"] == 2
     assert "budget reached" in capsys.readouterr().out
 
 
@@ -1694,3 +1965,168 @@ def test_a_run_without_a_gateway_records_no_gateway_url(tmp_path):
     out = tmp_path / "runs"
     assert dry(out) == 0
     assert "gateway_url" not in read(out / "MANIFEST.json")["args"]
+
+
+def test_a_timed_out_run_books_its_estimated_cost_without_a_per_call_cap(tmp_path, monkeypatch):
+    """Without --per-call-usd a timeout used to book USD 0. It now books the estimate from the usage events of its
+    transcript, marked `cost_estimated`, and the estimate counts in the manifest total and the budget guard.
+    Observed red against 59d70c3: assert 0.0 == 0.007253 ± 7.3e-09."""
+    from tsbench.core import pricing
+
+    events = [{"type": "system", "subtype": "init", "model": HAIKU},
+              {"type": "system", "subtype": "thinking_tokens", "estimated_tokens_delta": 2000},
+              {"type": "assistant", "message": {"id": "m1", "model": HAIKU, "content": [], "usage": {
+                  "input_tokens": 10, "cache_creation_input_tokens": 50000, "cache_read_input_tokens": 0,
+                  "output_tokens": 3}}}]
+    est = usd(pricing.estimate_cost(events, HAIKU))
+
+    def fake(argv, prompt, env, transcript, cond, model, *, timeout_s, disallowed, **kw):
+        pathlib.Path(transcript).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(transcript).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        return runner.Outcome(events=events, init=events[0], mismatches=[], result=None, exit_code=-9,
+                              wall_s=1800.0, stderr_tail="", timed_out=True, init_aborted=False, init_seen=True), []
+
+    monkeypatch.setattr(runner, "execute_with_retries", fake)
+    out = tmp_path / "runs"
+    dry(out)
+    (r,) = plan_runs(out)
+    meta = meta_of(out, r)
+    assert meta["cost_usd"] == pytest.approx(est)
+    assert meta["cost_estimated"] is True and meta["cost_unknown"] is True
+    assert meta["cost_estimate"]["table_sha256"] == pricing.PRICE_TABLE_SHA256
+    assert read(out / "MANIFEST.json")["total_cost_usd"] == pytest.approx(est)
+
+
+def test_a_failed_mcp_warm_up_is_flagged_and_listed(tmp_path, monkeypatch):
+    """A C run whose warm-up ended with ok false carries the flag `mcp_warmup_failed` in its sidecar, so the manifest
+    lists it among the flagged runs (and the run folder's README with them); the run itself goes on.
+    Observed red against 0b1de16: AssertionError: assert 'mcp_warmup_failed' in ['c_no_mcp_call']."""
+    monkeypatch.setattr(runner, "warm_mcp", lambda session, env: {"ok": False, "attempts": [{"error": "no answer"}]})
+    stub_runs(monkeypatch, answered)
+    out = tmp_path / "runs"
+    assert dry(out, conds="C") == 0
+    (r,) = plan_runs(out)
+    assert "mcp_warmup_failed" in meta_of(out, r)["flags"]
+    assert {"run_id": r["run_id"], "flags": meta_of(out, r)["flags"]} in read(out / "MANIFEST.json")["flagged_runs"]
+
+
+def test_the_manifest_counts_the_outcomes_per_condition(tmp_path, monkeypatch):
+    """init_abort and not_run are harness failures and are reported per condition, never silently.
+    Observed red against 0b1de16: KeyError: 'outcomes_by_condition'."""
+    stub_runs(monkeypatch, answered)
+    out = tmp_path / "runs"
+    assert dry(out, conds="A,C") == 0
+    assert read(out / "MANIFEST.json")["outcomes_by_condition"] == {"A": {"result": 1}, "C": {"result": 1}}
+
+
+def test_a_sidecar_records_end_time_served_model_effort_sampling_and_the_manifest_the_archives(tmp_path):
+    """Everything the run-set check needs: the sidecar's `ended_utc`, the model ids the API reported on the assistant
+    messages (`api_models`), the effort that reached the model and the sampling (not observable in the stream, so
+    null with a note); the manifest (schema 3) keeps every archive's sha256 and, per requested model, the served ids
+    and its first start and last end.
+    Observed red against 12e901e: KeyError: 'ended_utc'."""
+    out = tmp_path / "runs"
+    assert dry(out, conds="A,B") == 0
+    for r in plan_runs(out):
+        meta = meta_of(out, r)
+        assert meta["ended_utc"] >= meta["started_utc"]
+        assert meta["api_models"] == [HAIKU] and meta["effort_applied"] == "medium"
+        assert meta["sampling"]["temperature"] is None and meta["sampling"]["note"]
+        assert isinstance(meta["thinking_observed"], bool)
+    m = read(out / "MANIFEST.json")
+    assert m["schema"] == 3
+    assert m["archives"] == {r["run_id"]: meta_of(out, r)["workdir_archive"]["sha256"] for r in plan_runs(out)}
+    win = m["model_windows"][HAIKU]
+    assert win["api_models"] == [HAIKU] and win["first_started_utc"] <= win["last_ended_utc"]
+
+
+def test_a_gateway_run_records_that_the_effort_is_not_known_to_reach_the_model(tmp_path):
+    """Observed red against 12e901e: KeyError: 'effort_applied'."""
+    out = tmp_path / "runs"
+    argv = ["--split", "pilot", "--models", "qwen3-30b-a3b-instruct-2507", "--conditions", "A", "--effort", "medium",
+            "--k", "1", "--budget-usd", "1", "--out", str(out), "--dry-run", "--limit", "1", "--gateway"]
+    assert runner.main(argv) == 0
+    (r,) = plan_runs(out)
+    meta = meta_of(out, r)
+    assert meta["effort_applied"] is None and "effort" in meta["effort_note"]
+    assert meta["api_models"] == ["qwen3-30b-a3b-instruct-2507"]
+
+
+def test_the_runner_refuses_to_start_below_the_free_space_threshold_and_stops_when_it_is_reached(tmp_path, monkeypatch,
+                                                                                                   capsys):
+    """A full disk cut a calibration transcript. The runner refuses to start when the run drive (the --out folder or
+    the run base) has less than the threshold free (TSBENCH_MIN_FREE_GB, default 2), and stops before a run that would
+    start below it (`stop.reason` disk_low, the rest `not_run`, resumable).
+    Observed red against 12e901e: AttributeError: <module 'tsbench.run.runner' ...> has no attribute 'free_bytes'."""
+    monkeypatch.setattr(runner, "free_bytes", lambda path: 10 ** 8)
+    out = tmp_path / "runs"
+    with pytest.raises(SystemExit) as e:
+        dry(out)
+    assert e.value.code == 2 and "free" in capsys.readouterr().err and not out.exists()
+    seen = iter([10 ** 12, 10 ** 12, 10 ** 12, 10 ** 8] + [10 ** 8] * 20)
+    monkeypatch.setattr(runner, "free_bytes", lambda path: next(seen))
+    out2 = tmp_path / "runs2"
+    rc = dry(out2, limit=3)
+    m = read(out2 / "MANIFEST.json")
+    assert rc == runner.EX_TEMPFAIL and m["stop"]["reason"] == "disk_low"
+    assert m["counts"]["not_run_disk"] >= 1
+
+
+def test_a_gateway_sidecar_cites_the_evidence_that_the_effort_reaches_the_gateway(tmp_path):
+    """`effort_applied` stays null (the stream does not confirm it), but the note names the level sent and the evidence
+    that the gateway passes the effort on: DeepSeek V4.1's HTTP 400 on --effort medium.
+
+    Red before the fix: AssertionError: assert 'HTTP 400' in 'effort not known to reach the model: the claude CLI
+    decides per model whether it sends --effort, and the stream events do not say; a request capture shows it'"""
+    out = tmp_path / "runs"
+    argv = ["--split", "pilot", "--models", "deepseek-v4.1-flash-1017", "--conditions", "A", "--effort", "medium",
+            "--k", "1", "--budget-usd", "1", "--out", str(out), "--dry-run", "--limit", "1", "--gateway"]
+    assert runner.main(argv) == 0
+    (r,) = plan_runs(out)
+    meta = meta_of(out, r)
+    assert meta["effort_applied"] is None
+    note = meta["effort_note"]
+    assert "HTTP 400" in note and "reasoning_effort" in note and "DeepSeek V4.1" in note
+    assert "--effort high sent (requested medium)" in note
+    assert "not known to reach" not in note
+
+
+def test_a_gateway_run_prints_no_cost_figure(tmp_path, capsys):
+    """scores.csv leaves a gateway run's cost_usd empty; the runner's console says the same instead of a USD figure.
+
+    Red before the fix: AssertionError: assert 'cost=n/a (gateway)' in '[1/1]
+    qwen3-30b-a3b-instruct-2507/A/medium/P-closed_form-01-k1 cost=0.0000 spent=0.0000'"""
+    out = tmp_path / "runs"
+    argv = ["--split", "pilot", "--models", "qwen3-30b-a3b-instruct-2507", "--conditions", "A", "--effort", "medium",
+            "--k", "1", "--budget-usd", "1", "--out", str(out), "--dry-run", "--limit", "1", "--gateway"]
+    assert runner.main(argv) == 0
+    lines = capsys.readouterr().out.splitlines()
+    run_line = next(line for line in lines if line.startswith("[1/1] "))
+    assert "cost=n/a (gateway)" in run_line
+    assert "cost=0" not in run_line and "spent=" not in run_line
+    final = next(line for line in lines if line.startswith("done="))
+    assert "cost=n/a (gateway)" in final and "cost=USD" not in final
+    # a direct run keeps its figures
+    direct = ["--split", "pilot", "--models", HAIKU, "--conditions", "A", "--effort", "medium", "--k", "1",
+              "--budget-usd", "1", "--out", str(tmp_path / "direct"), "--dry-run", "--limit", "1"]
+    assert runner.main(direct) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert re.search(r"cost=\d+\.\d{4} spent=\d+\.\d{4}", next(x for x in lines if x.startswith("[1/1] ")))
+    assert "cost=USD " in next(x for x in lines if x.startswith("done="))
+
+
+def test_a_real_run_records_the_sha256_of_the_claude_binary(tmp_path, real_mode, monkeypatch):
+    """The manifest names the binary that ran by its sha256, so a reader can check from the deposit that every run of
+    the set used the frozen claude CLI (compliance check 3, reviewer point 1).
+
+    Red before the fix: AssertionError: assert {'real': 'fak...used': 'real'} == {'used': 'rea...'} (Right contains 1
+    more item: {'sha256': ...})"""
+    binary = tmp_path / "frozen-claude"
+    binary.write_text("#!/bin/sh\necho '2.1.332 (Claude Code)'\n", encoding="utf-8")
+    binary.chmod(0o755)
+    monkeypatch.setenv("TSBENCH_CLAUDE", str(binary))
+    monkeypatch.setenv("FAKE_COST_USD", "0")
+    assert real(tmp_path, conds="A") == 0
+    m = read(tmp_path / "runs" / "MANIFEST.json")
+    assert m["claude_version"] == {"used": "real", "real": "fake-0",
+                                   "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}

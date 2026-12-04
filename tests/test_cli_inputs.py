@@ -39,15 +39,19 @@ def make_venv(root, packages=None, tanabesugano=False):
     py.write_text(STUB.format(python=f"{MINOR}.0"), encoding="utf-8")
     py.chmod(py.stat().st_mode | stat.S_IXUSR)
     (venv / "bin" / "packages.json").write_text(json.dumps(PINS if packages is None else packages), encoding="utf-8")
+    (venv / "lib" / f"python{MINOR}" / "site-packages").mkdir(parents=True)
+    b_stack.install_pip_shim(venv, PINS)  # a valid venv-B of Study 2 carries the pip shim
     if tanabesugano:
         (venv / "bin" / "tanabesugano").write_text("", encoding="utf-8")
     return venv
 
 
-def digest_of_pins() -> str:
+def digest_of_pins(venv) -> str:
     """The digest the stub venv must give: sha256 over the pin file and the sorted `name==version` listing."""
     listing = "\n".join(f"{name}=={version}" for name, version in sorted(PINS.items()))
-    return hashlib.sha256((PIN_TEXT + "\n--installed--\n" + listing + "\n").encode("utf-8")).hexdigest()
+    shim = b_stack.pip_shim_sha256(venv, PINS)  # Study 2: the pip shim is part of the digest
+    return hashlib.sha256((PIN_TEXT + "\n--installed--\n" + listing + "\n--pip-shim--\n" + shim + "\n")
+                          .encode("utf-8")).hexdigest()
 
 
 def b_stack_cli(*args):
@@ -82,7 +86,7 @@ def test_check_describes_a_venv_with_the_pinned_stack(tmp_path, capsys):
     venv = make_venv(tmp_path)
     assert b_stack_cli("--check", "--venv", str(venv)) == 0
     out, err = capsys.readouterr()
-    digest = digest_of_pins()
+    digest = digest_of_pins(venv)
     listing = ", ".join(f"{name}=={version}" for name, version in sorted(PINS.items()))
     assert err == ""
     assert out == f"B stack OK: {venv}\n  python {MINOR}.0\n  digest {digest}\n  {listing}\n"
@@ -92,7 +96,8 @@ def test_check_with_json_prints_the_description(tmp_path, capsys):
     venv = make_venv(tmp_path)
     assert b_stack_cli("--check", "--json", "--venv", str(venv)) == 0
     expected = {"path": str(venv), "bin": str(venv / "bin"), "python": f"{MINOR}.0",
-                "packages": dict(sorted(PINS.items())), "digest": digest_of_pins()}
+                "packages": dict(sorted(PINS.items())), "digest": digest_of_pins(venv),
+                "pip_shim_sha256": b_stack.pip_shim_sha256(venv, PINS)}
     assert capsys.readouterr().out == json.dumps(expected, indent=2, sort_keys=True) + "\n"
 
 
@@ -123,4 +128,6 @@ def test_a_venv_with_tanabesugano_is_never_repaired(tmp_path, flags, monkeypatch
     venv = make_venv(tmp_path, tanabesugano=True)
     assert b_stack_cli(*flags, "--venv", str(venv)) == 1
     assert capsys.readouterr().err == (f"b_stack: `import tanabesugano` succeeds in {venv}; B must not have it\n")
-    assert sorted(p.name for p in (venv / "bin").iterdir()) == ["packages.json", "python", "tanabesugano"]
+    # nothing was installed or changed: the folder holds what make_venv put there (with the pip shim)
+    assert sorted(p.name for p in (venv / "bin").iterdir()) == ["packages.json", "pip", "pip3", "python",
+                                                                 "tanabesugano"]

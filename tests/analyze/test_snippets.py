@@ -17,7 +17,9 @@ SECOND = "python3 - <<'EOF'\nprint(2044)\nEOF\ncat > notes.txt <<EOF\nDq 2044\nE
 
 def _events():
     return [*bash("t1", FIRST, "Exit code 1\nTraceback (most recent call last):\nValueError: x", err=True),
-            use("t2", "bash", {"command": "ls"}),  # an unknown tool name: never ran, no snippet
+            # an unknown tool name: never ran, no snippet. (Study 1 used "bash" here, but the CLI runs a call named
+            # "bash": it is the shell tool, H-B6, tests/core/test_toolnames.py)
+            use("t2", "Shell", {"command": "ls"}),
             *bash("t3", SECOND, "2044\n"),
             *bash("t4", "", ""),  # an empty command: no snippet, as `report artifacts`
             *result(ANSWER)]

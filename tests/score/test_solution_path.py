@@ -107,7 +107,7 @@ def test_a_parsed_transcript_is_not_read_again(tmp_path, monkeypatch):
 def test_the_path_validates_against_its_schema(tmp_path):
     path = sp.solution_path(_transcript(tmp_path))
     assert validate_instance(SCHEMA, path) == []
-    assert path["format"] == "tsbench.solution_path/1"
+    assert path["format"] == "tsbench.solution_path/2"
     assert path["transcript_sha256"] == hashlib.sha256(_transcript(tmp_path / "x").read_bytes()).hexdigest()
 
 
@@ -320,3 +320,21 @@ def test_main_looks_the_task_up_by_the_file_name(tmp_path):
     assert sp.main(["--runs", str(runs), "--out", str(out)]) == 0
     written = json.loads((out / "B" / "medium" / "P-numerical-01-k1.path.json").read_text(encoding="utf-8"))
     assert written["answer"] == VALID and written["summary"]["n_linked"] == 2
+
+
+def test_a_long_tool_result_reaches_the_path_whole(tmp_path):
+    """H-0e: the score input keeps all 50 000 characters of a result, and a number printed after character 20 000 is
+    linked to its step. Observed red against commit 526033b: AssertionError: assert ('xxx...xxx' ==
+    'xxx...yyy'): `stdout` was cut at 20 000 characters."""
+    out = "x" * 30_000 + "\nDq = 1234.5 B = 678.9\n" + "y" * 20_000
+    events = [{"type": "system", "subtype": "init", "tools": ["Bash", "StructuredOutput"]},
+              _use("t0", "Bash", {"command": "python3 fit.py"}), _res("t0", out),
+              {"type": "result", "subtype": "success", "is_error": False, "result": "",
+               "structured_output": {"Dq": 1234.5, "B": 678.9, "C": None, "out_of_scope": False, "reason": "x"}}]
+    path = tmp_path / "m" / "B" / "medium" / "P-numerical-01-k1.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    got = sp.solution_path(path)
+    assert got["steps"][0]["stdout"] == out and "stdout_truncated" not in got["steps"][0]
+    assert {v["path"]: v["steps"] for v in got["values"] if v["path"] in ("Dq", "B")} == {"Dq": [0], "B": [0]}
+    assert validate_instance(SCHEMA, got) == []

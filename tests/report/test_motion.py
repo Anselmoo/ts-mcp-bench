@@ -85,6 +85,9 @@ window.__stopAt = async stop => {
 """
 
 
+DEVTOOLS_WAIT_S = 120  # Chrome's DevTools port and WebSocket; 30 s failed only under load on the benchmark host
+
+
 class Browser:
     """One headless Chrome with one tab, driven over the DevTools protocol (CDP) on its browser WebSocket."""
 
@@ -95,7 +98,7 @@ class Browser:
             args.append("--no-sandbox")  # root in a CI container
         self.proc = subprocess.Popen([*args, "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         port_file = profile / "DevToolsActivePort"
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + DEVTOOLS_WAIT_S
         while not (port_file.is_file() and len(port_file.read_text(encoding="utf-8").split()) >= 2):
             if self.proc.poll() is not None or time.monotonic() > deadline:
                 self.proc.kill()
@@ -103,7 +106,8 @@ class Browser:
             time.sleep(0.05)
         port, path = port_file.read_text(encoding="utf-8").split()[:2]
         self.stack = contextlib.ExitStack()
-        self.ws = self.stack.enter_context(connect(f"ws://127.0.0.1:{port}{path}", max_size=None, open_timeout=30))
+        self.ws = self.stack.enter_context(connect(f"ws://127.0.0.1:{port}{path}", max_size=None,
+                                                    open_timeout=DEVTOOLS_WAIT_S))
         self.ids = itertools.count(1)
         target = self.send("Target.createTarget", url="about:blank")["targetId"]
         self.session = self.send("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]

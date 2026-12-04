@@ -27,6 +27,12 @@ def build_all(names, ctx, out, raster: bool = True) -> dict:
     return made
 
 
+def default_ci(found) -> str:
+    """bootstrap (tasks resampled) when a run set was planned with task set v3 (Study 2), else wilson (Study 1)."""
+    from tsbench.score.score import task_set_of_runs
+    return "bootstrap" if any(task_set_of_runs(f[0]) == "v3" for f in found) else "wilson"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="tsbench figures", description=__doc__.splitlines()[0])
     ap.add_argument("figure", choices=[*FIGURE_NAMES, "all"])
@@ -37,9 +43,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="compare <name>.source.csv byte for byte and <name>.json without its volatile keys with the "
                          "files in GOLDEN; exit 1 on a difference")
     ap.add_argument("--theme", default="neutral", help="colour theme of the vendored Figura helpers")
-    ap.add_argument("--ci", choices=("wilson", "bootstrap"), default="wilson",
+    ap.add_argument("--ci", choices=("wilson", "bootstrap"), default=None,
                     help="interval of accuracy_by_model / accuracy_by_class: Wilson over runs, or a task-clustered "
-                         "bootstrap")
+                         "bootstrap (exact over runs where every run is correct or wrong); default: bootstrap for "
+                         "run sets of task set v3 (Study 2), Wilson for Study 1 (its committed figures)")
     ap.add_argument("--rescore", action="store_true",
                     help="score the transcripts in memory instead of reading scores.csv")
     ap.add_argument("--no-footer", action="store_true", help="omit the 'pilot data' footer line inside the figure")
@@ -57,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"refusing: {exc}", file=sys.stderr)
         return 2
-    ctx = Context(sets=sets, theme=args.theme, ci=args.ci, footer=not args.no_footer)
+    ctx = Context(sets=sets, theme=args.theme, ci=args.ci or default_ci(found), footer=not args.no_footer)
     names = list(FIGURE_NAMES) if args.figure == "all" else [args.figure]
     with tempfile.TemporaryDirectory(prefix="tsbench-figures-") as tmp:
         out = pathlib.Path(args.out or tmp)

@@ -12,8 +12,13 @@ listable inside B on Linux.
     tsbench env b-stack            # create or repair, validate, print path and digest
     tsbench env b-stack --check    # validate only, never creates or installs
 
-`ensure_b_stack()` is idempotent. The digest is sha256 over the pin file and the sorted `name==version` listing of what
-is really installed (importlib.metadata run by the venv's own python).
+`ensure_b_stack()` is idempotent. The digest is sha256 over the pin file, the sorted `name==version` listing of what
+is really installed (importlib.metadata run by the venv's own python) and the sha256 of the pip shim.
+
+The pip shim (Study 2): venv-B has no pip and no network, and in Study 1 models tried to install packages
+that were already there. `bin/pip`, `bin/pip3` and a `pip` module stub (`python -m pip`) print that the environment is
+offline and list the installed stack, then exit 1. The prompts of A, B and C stay byte-identical; the information
+reaches only a model that tries pip. The shim is written by `ensure_b_stack` and checked by `validate`.
 """
 from __future__ import annotations
 
@@ -158,12 +163,75 @@ def load_pins(pin_file: pathlib.Path = PIN_FILE) -> tuple[dict[str, str], str | 
 
 
 # ------------------------------------------------------------------ digest
-def stack_digest(pin_text: str, packages: dict[str, str]) -> str:
-    """sha256 over the pin file and the `pip freeze`-style listing of the installed packages
-    (sorted, normalised names)."""
+def stack_digest(pin_text: str, packages: dict[str, str], shim_sha256: str | None = None) -> str:
+    """sha256 over the pin file, the `pip freeze`-style listing of the installed packages (sorted, normalised names)
+    and, when given, the sha256 of the pip shim (`pip_shim_sha256`). Without a shim it is the Study 1 digest."""
     normalized = sorted((normalize_package_name(n), v) for n, v in packages.items())
     listing = "\n".join(f"{n}=={v}" for n, v in normalized)
-    return hashlib.sha256((pin_text + "\n--installed--\n" + listing + "\n").encode("utf-8")).hexdigest()
+    shim = f"--pip-shim--\n{shim_sha256}\n" if shim_sha256 else ""
+    return hashlib.sha256((pin_text + "\n--installed--\n" + listing + "\n" + shim).encode("utf-8")).hexdigest()
+
+
+# ------------------------------------------------------------------ the pip shim
+PIP_SHIM_NAMES = ("pip", "pip3")
+PIP_OFFLINE_TEXT = ("pip: this Python environment is offline and fixed; packages cannot be installed, upgraded or "
+                    "downloaded.")
+
+
+def pip_message(pins: dict[str, str]) -> str:
+    """What the shim prints: offline, and every installed (pinned) package."""
+    listing = " ".join(f"{n}=={v}" for n, v in pins.items())
+    return f"{PIP_OFFLINE_TEXT}\nInstalled: {listing}\n"
+
+
+def pip_shim_files(venv: pathlib.Path, pins: dict[str, str]) -> dict[pathlib.Path, str]:
+    """path -> text of every shim file: bin/pip, bin/pip3 (sh scripts) and the module stub pip/__init__.py and
+    pip/__main__.py in the venv's site-packages. Raises BStackError when the venv has no site-packages folder."""
+    msg = pip_message(pins)
+    script = f"#!/bin/sh\ncat >&2 <<'TSBENCH_PIP_SHIM'\n{msg}TSBENCH_PIP_SHIM\nexit 1\n"
+    module = (f'"""tsbench pip shim: the environment is offline; nothing can be installed."""\n'
+              f"import sys\n\nMESSAGE = {msg!r}\n\n\ndef main(*args, **kwargs):\n"
+              f"    sys.stderr.write(MESSAGE)\n    return 1\n")
+    sites = sorted(pathlib.Path(venv).glob("lib/python3*/site-packages"))
+    if not sites:
+        raise BStackError(f"{venv} has no lib/python3*/site-packages; the pip shim has nowhere to go")
+    files = {bin_dir(venv) / name: script for name in PIP_SHIM_NAMES}
+    files[sites[0] / "pip" / "__init__.py"] = module
+    files[sites[0] / "pip" / "__main__.py"] = "import sys\n\nfrom pip import main\n\nsys.exit(main())\n"
+    return files
+
+
+def pip_shim_sha256(venv: pathlib.Path, pins: dict[str, str]) -> str:
+    """sha256 over the relative paths and texts of the shim files as they should be."""
+    h = hashlib.sha256()
+    for path, text in sorted(pip_shim_files(venv, pins).items()):
+        h.update(f"{path.relative_to(venv).as_posix()}\n{text}\n".encode())
+    return h.hexdigest()
+
+
+def install_pip_shim(venv: pathlib.Path, pins: dict[str, str]) -> None:
+    """Write the shim files (scripts executable). Idempotent."""
+    for path, text in pip_shim_files(venv, pins).items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        if path.parent == bin_dir(venv):
+            path.chmod(0o755)
+
+
+def pip_shim_problems(venv: pathlib.Path, pins: dict[str, str]) -> list[str]:
+    """[] when every shim file is there with the expected text (and the scripts are executable)."""
+    problems = []
+    for path, text in pip_shim_files(venv, pins).items():
+        try:
+            same = path.read_text(encoding="utf-8") == text
+        except OSError:
+            problems.append(f"{path.relative_to(venv)} missing")
+            continue
+        if not same:
+            problems.append(f"{path.relative_to(venv)} differs")
+        elif path.parent == bin_dir(venv) and not os.access(path, os.X_OK):
+            problems.append(f"{path.relative_to(venv)} is not executable")
+    return problems
 
 
 def _run(cmd, **kw) -> subprocess.CompletedProcess:
@@ -211,6 +279,9 @@ def validate(venv: pathlib.Path, pin_file: pathlib.Path = PIN_FILE, run=_run) ->
     r = run([str(py), "-I", "-c", "import " + ", ".join(REQUIRED_IMPORTS)], timeout=300)
     if r.returncode != 0:
         raise BStackError(f"importing {', '.join(REQUIRED_IMPORTS)} fails in {venv}: {r.stderr.strip()[-200:]}")
+    shim = pip_shim_problems(venv, pins)
+    if shim:
+        raise BStackError("the pip shim of venv-B is not in place (" + "; ".join(shim) + ")")
     return describe(venv, pin_file, pyver, have)
 
 
@@ -218,9 +289,11 @@ def describe(venv: pathlib.Path, pin_file: pathlib.Path = PIN_FILE, pyver: str |
              packages: dict[str, str] | None = None) -> dict:
     """The `b_stack` block of the manifest: path, python, packages, digest (+ the bin dir)."""
     packages = installed_packages(venv) if packages is None else packages
+    pins, _minor = load_pins(pin_file)
+    shim = pip_shim_sha256(venv, pins)
     return {"path": str(venv), "bin": str(bin_dir(venv)), "python": pyver or python_version(venv),
-            "packages": dict(sorted(packages.items())),
-            "digest": stack_digest(pathlib.Path(pin_file).read_text(encoding="utf-8"), packages)}
+            "packages": dict(sorted(packages.items())), "pip_shim_sha256": shim,
+            "digest": stack_digest(pathlib.Path(pin_file).read_text(encoding="utf-8"), packages, shim)}
 
 
 def digest_if_present(venv: pathlib.Path, pin_file: pathlib.Path = PIN_FILE) -> str | None:
@@ -290,6 +363,7 @@ def ensure_b_stack(venv: pathlib.Path | str | None = None, pin_file: pathlib.Pat
     r = run([uv, "pip", "install", "--python", str(python_of(venv)), "-r", str(pin_file)], timeout=1800)
     if r.returncode != 0:
         raise BStackError(f"uv pip install failed: {(r.stderr or r.stdout).strip()[-400:]}")
+    install_pip_shim(venv, pins)
     return validate(venv, pin_file, run)
 
 

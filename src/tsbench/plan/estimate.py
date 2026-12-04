@@ -4,9 +4,9 @@
 
 How the numbers are made:
   * Samples are the rows of `scores.csv` in the `--from-runs` directories (`cost_usd`, `wall_time_s`), grouped by
-    model x condition x measured class. When several directories hold runs of the same model x condition, the LAST
-    directory named wins and the earlier samples of that model x condition are dropped (name a re-run after the run
-    it replaces).
+    model x condition x measured class. When several directories hold runs of the same model x condition, their
+    samples are pooled (every run set counts; leave out a directory whose runs should not). `--cost-samples` is
+    another name of `--from-runs`, the runner's name for the same thing.
   * A run of the plan costs the mean of the samples of its model x condition x measured class. When the measured runs
     hold samples of the plan class itself, those are used and the factor is 1. Otherwise the measured
     class is MEASURED_CLASS[plan class] and the mean is multiplied by CLASS_FACTOR. A class without samples falls back
@@ -55,7 +55,16 @@ MEASURED_CLASS = {
     "batch": "numerical",              # eight model calls or calculations in one task
     "pairing": "racah_c",              # a terms-table read-out over several configurations
     "diagram": "curve",                # 9 points x 6 levels: the same kind of answer as a curve task,
-}                                      # three times as long
+                                       # three times as long
+    # task set v3: every class is its own measured class (no v2 class does the same work); a v3 class with no
+    # samples of its own is priced from the pooled runs of its model x condition (n=0 in the detail)
+    "K1_anchor": "K1_anchor",
+    "K2_literature": "K2_literature",
+    "K3_fullspectrum": "K3_fullspectrum",
+    "K4_crossover_freeC": "K4_crossover_freeC",
+    "K5_undetermined": "K5_undetermined",
+    "K6_uncertainty_series": "K6_uncertainty_series",
+}
 # diagram: 54 values instead of 9, so more output than a curve task
 # applied only to a mapped class (a plan class priced from another class)
 CLASS_FACTOR = {"numerical_hard": 1.5, "crossover": 1.5, "curve": 1.5, "literature_all": 1.2, "literature_new": 1.2,
@@ -76,30 +85,45 @@ def _num(v):
 
 
 def read_samples(dirs) -> tuple[dict, dict]:
-    """({(model, cond): {class: [(cost, wall), ...]}}, {(model, cond): directory it came from}); the last directory
-    that has a model x condition wins."""
+    """({(model, cond): {class: [(cost, wall), ...]}}, {(model, cond): [directories they came from]}); the samples of
+    every directory that has a model x condition are pooled, in the order the directories are named. Each run counts
+    once: a directory is read once by its real path (a repeat or a link is skipped), and a row whose (`run_id`,
+    `transcript_sha256`) an earlier row had is skipped (a nested folder or a rescored copy of the same transcripts). A
+    row without either column counts (a scores.csv from before those columns)."""
     per_dir = []
+    seen_dirs: set[pathlib.Path] = set()
+    seen_runs: set[tuple[str, str]] = set()
     for d in dirs:
         path = pathlib.Path(d) / "scores.csv"
         if not path.is_file():
             raise SystemExit(f"estimate: {path} not found")
+        real = path.resolve()
+        if real in seen_dirs:
+            continue
+        seen_dirs.add(real)
         cells: dict = defaultdict(lambda: defaultdict(list))
         with open(path, newline="", encoding="utf-8") as fh:
             for row in csv.DictReader(fh):
                 cost = _num(row.get("cost_usd"))
                 if cost is None:
                     continue
+                run = (row.get("run_id") or "", row.get("transcript_sha256") or "")
+                if all(run):
+                    if run in seen_runs:
+                        continue
+                    seen_runs.add(run)
                 wall = _num(row.get("wall_time_s"))
                 wall = wall if wall is not None else _num(row.get("duration_s"))
                 cells[(row["model"], row["condition"])][measured_class(row)].append((cost, wall))
         per_dir.append((str(d), cells))
-    out: dict = {}
-    source: dict = {}
+    out: dict = defaultdict(lambda: defaultdict(list))
+    source: dict = defaultdict(list)
     for name, cells in per_dir:
         for key, classes in cells.items():
-            out[key] = classes
-            source[key] = name
-    return out, source
+            for cls, samples in classes.items():
+                out[key][cls].extend(samples)
+            source[key].append(name)
+    return {k: dict(v) for k, v in out.items()}, dict(source)
 
 
 def _pooled(classes: dict) -> list[tuple[float, float | None]]:
@@ -184,7 +208,7 @@ def pooled_table(samples: dict, source: dict) -> list[dict]:
         costs, walls = [c for c, _w in pooled], [w for _c, w in pooled]
         rows.append({"model": model, "condition": cond, "n": len(pooled), "mean_cost": _mean(costs),
                      "p90_cost": _p90(costs), "mean_wall_s": _mean(walls),
-                     "from": pathlib.Path(source[(model, cond)]).name,
+                     "from": "+".join(pathlib.Path(d).name for d in source[(model, cond)]),
                      "per_class_n": {c: len(v) for c, v in sorted(classes.items())}})
     return rows
 
@@ -196,8 +220,9 @@ def _hours(s: float) -> str:
 def budget_check(plan, result: dict) -> tuple[float, float, float, bool]:
     """(plan budget, expected total, sum of p90s, budget >= sum of p90s).
 
-    There is no per-call cap: `budget_usd_total` is only the run-set guard (the runner never STARTS a run once
-    the spent total reaches it and never cuts a running call). A budget below the expected total leaves the last runs
+    There is no per-call cap: `budget_usd_total` is only the run-set guard (the runner starts a block of k x task x
+    model x effort only when the spent total plus the block's estimated p90 stays within it, and never cuts a started
+    block or a running call). A budget below the expected total leaves the last runs
     of the plan (the late k) unstarted; `--per-call-usd X` on the runner is the only way to cap one call."""
     t = result["total"]
     budget = float(plan.header["budget_usd_total"])
@@ -210,7 +235,7 @@ def report_lines(plan, result: dict, table: list[dict], overhead: float, detail:
     spec = h["spec"]
     lines = [f"plan {h['plan_id'][:16]}: split {spec['split']}, {h['n_runs']} runs, models {len(spec['models'])}, "
              f"conditions {','.join(spec['conditions'])}, efforts {','.join(spec['efforts'])}, k = {spec['k']}",
-             "", "measured (model x condition: n runs, mean and p90 USD per run, mean wall s, source directory)"]
+             "", "measured (model x condition: n runs, mean and p90 USD per run, mean wall s, source directories)"]
     for r in table:
         lines.append(f"  {r['model']:<20}{r['condition']:<3}n={r['n']:<3} mean={r['mean_cost']:.4f} "
                      f"p90={r['p90_cost']:.4f} "
@@ -253,8 +278,8 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point of `tsbench plan estimate`; returns the exit code."""
     ap = argparse.ArgumentParser(prog="tsbench plan estimate", description=__doc__.split("\n\n")[0])
     ap.add_argument("--plan", required=True)
-    ap.add_argument("--from-runs", nargs="+", required=True, dest="from_runs",
-                    help="runs directories with scores.csv; the last one wins per model x condition")
+    ap.add_argument("--from-runs", "--cost-samples", nargs="+", required=True, dest="from_runs",
+                    help="runs directories with scores.csv; their samples are pooled per model x condition")
     ap.add_argument("--overhead", type=float, default=1.0)
     ap.add_argument("--detail", action="store_true",
                     help="also list the class mean behind every model x condition x class")

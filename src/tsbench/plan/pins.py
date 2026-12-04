@@ -77,8 +77,8 @@ def check_pins(planned: dict, live: dict) -> list[dict]:
 
 def claude_version_probe() -> str | None:
     """`claude --version`, best effort; None when claude is not installed. No model call."""
-    import shutil
-    exe = shutil.which("claude")
+    from tsbench.core import versions
+    exe = versions.claude_binary()
     if not exe:
         return None
     return claude_version(exe)

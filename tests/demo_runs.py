@@ -9,7 +9,8 @@ Nothing of it is stored in the repository. Each run set is one (model, condition
   leaves out the pairing and crossover tasks, so that a class has no run under a condition), and claude-haiku-5-5 on
   seven of those tasks. `demo-claude/claude-sonnet-5-5-stopped-B` holds one B run whose call stopped before the
   result event: a run that is not evaluable and has no .meta.json.
-- `demo-gateway/`: gemma-4-31b-it through the gateway, on fewer tasks under B and C than under A.
+- `demo-gateway/`: gemma-4-31b-it through the gateway, on fewer tasks under B and C than under A (a demo model, not
+  the Study 2 set; its /v1/models snapshot is a demo file written next to the plans, `DEMO_GATEWAY_MODELS`).
 
 The fake answers each task correctly or wrongly by a hash of prompt, model and condition, and one answer in twenty
 carries no JSON line, so the pages have correct, wrong and unparseable answers to show. Each call reports a fixed
@@ -18,6 +19,7 @@ are not scored: `tsbench score` and the report commands write scores.csv beside 
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
@@ -37,6 +39,9 @@ GEMMA = {"A": ("P-closed_form-01", "P-numerical-01", "P-tetrahedral-01", "P-curv
 
 SONNET_MODEL, HAIKU_MODEL, GATEWAY_MODEL = "claude-sonnet-5-5", "claude-haiku-5-5", "gemma-4-31b-it"
 HOST_LABEL = "demo"
+# the /v1/models snapshot the demo's gateway plans are built with (synthetic: the demo model takes images)
+DEMO_GATEWAY_MODELS_NAME = "demo-gateway-models.json"
+DEMO_GATEWAY_MODELS = {"object": "list", "data": [{"id": GATEWAY_MODEL, "input": ["text", "image"]}]}
 
 
 def run_sets() -> list[dict]:
@@ -79,9 +84,11 @@ def _build_one(root: pathlib.Path, plans: pathlib.Path, rs: dict) -> None:
     plan = plans / (rs["name"].replace("/", "__") + ".jsonl")
     env = _env(rs["fake"])
     gateway = ["--gateway"] if rs["gateway"] else []
+    snapshot = plans / DEMO_GATEWAY_MODELS_NAME  # written by `build` before the run sets
     _tsbench(["plan", "build", "--split", "pilot", "--models", rs["model"], "--conditions", rs["cond"],
               "--effort", "medium", "--k", "1", "--budget-usd", "10", "--task-ids", ",".join(rs["tasks"]),
-              "--out-plan", str(plan), *gateway], env)
+              "--out-plan", str(plan), *gateway, *(["--gateway-models", str(snapshot)] if rs["gateway"] else [])],
+             env)
     _tsbench(["run", "--plan", str(plan), "--dry-run", "--out", str(root / rs["name"]), *gateway], env,
              rs["exit"])
 
@@ -95,6 +102,7 @@ def build(root: pathlib.Path) -> pathlib.Path:
     plans = root.with_name(root.name + ".plans")
     plans.mkdir(parents=True)
     root.mkdir(parents=True)
+    (plans / DEMO_GATEWAY_MODELS_NAME).write_text(json.dumps(DEMO_GATEWAY_MODELS) + "\n", encoding="utf-8")
     with ThreadPoolExecutor(max_workers=4) as pool:
         for f in [pool.submit(_build_one, root, plans, rs) for rs in run_sets()]:
             f.result()

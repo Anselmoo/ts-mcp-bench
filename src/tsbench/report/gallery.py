@@ -39,10 +39,11 @@ import urllib.parse
 
 from tsbench.conditions import gateway_label
 from tsbench.report import page, reproduce, run_figures
-from tsbench.report.base import as_bool, as_run_sets, model_key, split_tasks
+from tsbench.report.base import as_bool, as_run_sets, model_key, split_tasks, tasks_of_runs
 from tsbench.report.page import href
 from tsbench.score import artifacts
 from tsbench.score.run_sets import run_sets_in
+from tsbench.score.score import effort_shown, effort_used_at
 
 EMBED_LIMIT = 300 * 1024          # downscale / prefer linking above this many bytes per image
 PAGE_BUDGET = 15 * 1024 * 1024    # total page size we aim for
@@ -188,15 +189,19 @@ def verdict_from_scores(row: dict | None) -> str:
 _TASKS: dict = {}
 
 
-def tasks_of(split: str = "pilot") -> dict:
-    """The tasks of `split` by id (cached per split). {} when the task set cannot be loaded."""
-    if split not in _TASKS:
+def tasks_of(split: str = "pilot", runs: pathlib.Path | None = None) -> dict:
+    """The tasks of `split` by id from the task set the run set `runs` was planned with (v2 without a run set; cached
+    per split and task set). {} when the task set cannot be loaded."""
+    from tsbench.score.score import task_set_of_runs
+    version = task_set_of_runs(runs) if runs is not None else "v2"
+    key = (split, version)
+    if key not in _TASKS:
         try:
-            _TASKS[split] = split_tasks(split)
+            _TASKS[key] = tasks_of_runs(runs, split) if runs is not None else split_tasks(split)
         except Exception as exc:  # noqa: BLE001
-            run_figures.log(f"{split} task set not loadable ({type(exc).__name__}: {exc})")
-            _TASKS[split] = {}
-    return _TASKS[split]
+            run_figures.log(f"{split} task set {version} not loadable ({type(exc).__name__}: {exc})")
+            _TASKS[key] = {}
+    return _TASKS[key]
 
 
 
@@ -277,7 +282,7 @@ def collect_runs(run_sets, reader=None, split: str = "pilot", whole: bool = Fals
             k_match = re.search(r"-k(\d+)$", stem)
             k = str(side.get("k") or (k_match.group(1) if k_match else 1))
             row = scores.get((model, cond, effort, task, k))
-            task_rec = tasks_of(split).get(task)
+            task_rec = tasks_of(split, root).get(task)
             ev = None
             tr = None
             try:
@@ -292,6 +297,7 @@ def collect_runs(run_sets, reader=None, split: str = "pilot", whole: bool = Fals
                 "model": model,
                 "cond": cond,
                 "effort": effort,
+                "effort_used": effort_used_at(t, str(effort), side),
                 "task": task,
                 "k": k,
                 "class": task_rec["class"] if task_rec else task_class(task, row),
@@ -534,7 +540,8 @@ def _image_claim(r: dict, info: dict) -> dict:
 
 
 def _head(r: dict, out_dir: pathlib.Path) -> dict:
-    return {"model": r["model"], "cond": r["cond"], "effort": str(r["effort"]), "k": r["k"], "task": r["task"],
+    return {"model": r["model"], "cond": r["cond"], "effort": effort_shown(r["effort"], r.get("effort_used")),
+            "k": r["k"], "task": r["task"],
             "cls": r["class"], "label": r["label"], "verdict": r["verdict"],
             "gateway": (gateway_label(reproduce.gateway_url(r.get("manifest") or {})) if r.get("gateway")
                         else "Anthropic API"),

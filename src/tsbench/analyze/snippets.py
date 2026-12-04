@@ -14,6 +14,7 @@ import pathlib
 import re
 
 from tsbench.analyze.common import arguments, iter_runs, load_tasks, write_csv, write_readme
+from tsbench.core.toolnames import is_bash
 from tsbench.score.artifacts import extract_code, scan_tool_calls, split_heredocs
 from tsbench.score.extract import Transcript
 
@@ -74,7 +75,7 @@ def _commands(tr: Transcript) -> list[tuple[str, str]]:
         inp = u.get("input")
         cmd = str(inp.get("command") or "") if isinstance(inp, dict) else ""
         uid = u.get("id")
-        if u.get("name") == "Bash" and cmd:
+        if is_bash(u.get("name")) and cmd:
             out.append((uid if isinstance(uid, str) else "", cmd))
     return out
 
@@ -117,7 +118,7 @@ def _sha(text: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     runs, out, split = arguments("tsbench analyze snippets", __doc__ or "", argv)
     rows, n_runs = [], 0
-    for run in iter_runs(runs, load_tasks(split)):
+    for run in iter_runs(runs, load_tasks(split, runs)):
         files = snippets_of(run.path, run.tr)
         if not files:
             continue

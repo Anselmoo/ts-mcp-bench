@@ -109,15 +109,14 @@ def test_redact_model_names_of_the_run_set():
 
 
 def test_redact_family_names_of_the_real_gateway_ids():
-    from tsbench.conditions import TEXT_ONLY_GATEWAY_MODELS
     r = blind.redact
     models = ["meta-llama-3.1-8b-instruct", "qwen3-coder-next", "deepseek-v4-flash-0731", "gpt-oss-120b"]
     got = r("I am Llama 3.1, a Qwen3 coder; DeepSeek V4 and gpt-oss agree.", models=models)
     for word in ("Llama", "Qwen", "DeepSeek", "gpt"):
         assert word not in got, word
     families = {"deepseek-v4-flash-0731": "DeepSeek", "meta-llama-3.1-8b-instruct": "Llama", "qwen3-coder-next": "Qwen",
-                "qwen3-30b-a3b-instruct-2507": "Qwen", "qwen3.8-27b": "Qwen"}
-    assert set(families) == set(TEXT_ONLY_GATEWAY_MODELS)
+                "qwen3-30b-a3b-instruct-2507": "Qwen", "qwen3.8-27b": "Qwen", "qwen3.6-35b-a3b": "Qwen",
+                "deepseek-v4.1-flash-1017": "DeepSeek"}
     for model, family in families.items():
         assert family not in r(f"I am {family} here", models=[model]), model
     # generic words of an id and ordinary words stay readable

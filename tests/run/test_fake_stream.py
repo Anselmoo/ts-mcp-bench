@@ -37,7 +37,8 @@ def head(model="m", tools=(), servers=()):
 
 def assistant(n: int, content: list) -> dict:
     return {"type": "assistant", "session_id": uid(1), "uuid": uid(n),
-            "message": {"id": "msg_" + uid(n + 1)[:12], "type": "message", "role": "assistant", "content": content}}
+            "message": {"id": "msg_" + uid(n + 1)[:12], "type": "message", "role": "assistant", "content": content,
+                        "model": "m"}}  # the served model id, as the real CLI reports it
 
 
 def user(n: int, tool_use_id: str, text: str) -> dict:
@@ -245,3 +246,22 @@ def test_fit_answer_keeps_c_only_when_required():
         if t.get("answer_schema", "fit") == "fit" and not t["expect_out_of_scope"]:
             ans = fake_cli.answer_for(t, True)
             assert ans["C"] == (t["reference"]["C"] if "C" in t["required"] else None)
+
+
+def test_the_fake_writes_the_mcp_stderr_log_where_the_mcp_config_names_it_and_nowhere_else(monkeypatch, capsys,
+                                                                                           tmp_path):
+    """The real ts.json wrapper writes the server's stderr to the path its last argument names (the run's folder). The
+    fake does the same, and with a config that names no log, or no readable config, it writes nothing; it never drops
+    a file into the folder it was started from.
+    Observed red against 6254bad: AssertionError: assert False (the log went to the cwd, not to the named path)."""
+    monkeypatch.chdir(tmp_path)
+    log = tmp_path / "wd" / "mcp-stderr.log"
+    log.parent.mkdir()
+    cfg = tmp_path / "ts.json"
+    cfg.write_text(json.dumps({"mcpServers": {"tanabesugano": {"command": "/bin/sh", "args": [
+        "-c", 'exec "$0" 2>>"$1"', "/x/tanabesugano-mcp", str(log)]}}}), encoding="utf-8")
+    stream(monkeypatch, capsys, ["-p", "--model", "m", "--mcp-config", str(cfg)], "Determine Dq.")
+    assert log.is_file()
+    stream(monkeypatch, capsys, ["-p", "--model", "m", "--mcp-config", str(tmp_path / "missing.json")],
+           "Determine Dq.")
+    assert not (tmp_path / "mcp-stderr.log").exists()

@@ -37,6 +37,10 @@ tools/functional_test.sh --fake                              # the same steps wi
 tools/functional_test.sh --fake --no-trace                   # the same, without the trace and the provenance page
 ```
 
+In the gateway mode the script first saves the gateway's `/v1/models` as `functional-test/gateway-models.json` (with the
+key, not a step) and builds the plan with `--gateway-models` on it, which decides whether the model gets the image
+tools in condition C.
+
 Default tasks: `P-closed_form-01, P-tetrahedral-01, P-crossover-01` (pilot split; `--tasks` changes them), k = 1, run
 order C, B, A. `functional-test/` is git-ignored, and so are its trace folders and provenance files.
 

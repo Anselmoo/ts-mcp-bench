@@ -69,7 +69,7 @@ def assert_hashes_match(out: pathlib.Path, header: dict) -> None:
     assert h["plan_id"] == header["plan_id"] == m["plan_id"] and h["plan_sha256"] == m["plan_sha256"]
     assert h["pins"] == header["pins"] and h["tasks"]["plan_tasks_sha256"] == header["tasks_sha256"]
     assert h["tasks"]["split"] == header["spec"]["split"] and len(h["tasks"]["file_sha256"]) == 64
-    assert h["tanabesugano_version"] == "2.0.0" and h["claude_cli_version"]["used"] == "fake"
+    assert h["tanabesugano_version"] == runner.REQUIRED_TANABESUGANO and h["claude_cli_version"]["used"] == "fake"
     assert h["system_prompts"] and all(len(s["sha256"]) == 64 for s in h["system_prompts"])
     assert h["answer_schemas"] and all(len(s["sha256"]) == 64 for s in h["answer_schemas"])
 
@@ -111,6 +111,10 @@ def test_plan_build_argv_from_the_spec():
     assert argv == ["tsbench", "plan", "build", "--split", "confirmatory", "--models", "a,b", "--conditions", "A,C",
                     "--effort", "medium", "--k", 3, "--k-from", 2, "--stage", "s2", "--budget-usd", 7.0, "--gateway",
                     "--i-have-preregistered", "10.1234/x", "--out-plan", "p.jsonl"]
+    header["gateway_models"] = {"sha256": "0" * 64, "inputs": {"a": ["text"], "b": ["text", "image"]}}
+    argv = inputs.plan_build_argv(header, out_plan="p.jsonl", preregistered=None)
+    i = argv.index("--gateway-models")
+    assert argv[i + 1] == '"$HERE/gateway_models.json"' and argv[i - 1] == "--gateway"
 
 
 def test_title_and_cost():
@@ -186,8 +190,14 @@ def test_commands_sh_reruns_the_run_set(tmp_path):
 
 def test_gateway_dry_run_sets_the_environment_by_name(tmp_path):
     out = tmp_path / "gw"
-    assert dry(out, "--gateway", models=(GATEWAY_MODEL,), conds="A,C", limit=1) == 0
+    snapshot = (pathlib.Path(__file__).resolve().parents[1] / "conditions" / "fixtures"
+                / "gwdg-v1-models-2026-12-01.json")
+    assert dry(out, "--gateway", "--gateway-models", str(snapshot), models=(GATEWAY_MODEL,), conds="A,C", limit=1) == 0
     text = (out / "inputs" / "commands.sh").read_text(encoding="utf-8")
+    assert '--gateway-models "$HERE/gateway_models.json"' in text
+    kept = json.loads((out / "inputs" / "gateway_models.json").read_text(encoding="utf-8"))
+    assert kept["data"] == [{"id": GATEWAY_MODEL, "input": ["text", "image"]}]
+    assert kept["sha256_of_original"] == P.load_plan(out / "plan.jsonl").header["gateway_models"]["sha256"]
     bash_n(out / "inputs" / "commands.sh")
     assert "export ANTHROPIC_BASE_URL=" in text and 'ANTHROPIC_AUTH_TOKEN="${GWDG_API_KEY' in text
     assert "unset ANTHROPIC_API_KEY" in text and "--gateway" in text
@@ -235,11 +245,19 @@ def test_sealed_confirmatory_run_keeps_its_prompts_out_of_inputs(tmp_path):
     tasks = [dict(t, split="confirmatory") for t in load("pilot")[:2]]
     plan = P.build_plan(tasks, {"split": "confirmatory", "models": [HAIKU], "conditions": ["A"], "efforts": ["medium"],
                                 "k": 1, "budget_usd": 1.0, "limit": 2}, created_utc=FIXED_TIME)
+    plan.header["preregistration_doi"] = "10.1234/x"
     clear = tmp_path / "clear" / "plan.jsonl"
     P.write_plan(plan, clear, markdown=False)
+    deposit = tmp_path / "deposit" / P.SEALED_NAME
+    deposit.parent.mkdir()
+    P.write_sealed(plan, deposit)
     out = tmp_path / "conf"
+    costs = tmp_path / "pilot"
+    costs.mkdir()
+    (costs / "scores.csv").write_text(f"model,condition,class,cost_usd\n{HAIKU},A,any,0.001\n", encoding="utf-8")
     assert runner.main(["--plan", str(clear), "--out", str(out), "--dry-run",
-                        "--i-have-preregistered", "10.1234/x"]) == 0
+                        "--i-have-preregistered", "10.1234/x", "--sealed-plan", str(deposit),
+                        "--cost-samples", str(costs)]) == 0
     assert not (out / "inputs" / "plan.jsonl").exists()
     sealed = P.load_plan(out / "inputs" / "plan.sealed.json")
     assert sealed.header["sealed"] is True and sealed.runs == []
@@ -250,6 +268,8 @@ def test_sealed_confirmatory_run_keeps_its_prompts_out_of_inputs(tmp_path):
     bash_n(cmd)
     text = cmd.read_text(encoding="utf-8")
     assert '--plan "${TSBENCH_CLEAR_PLAN:?' in text and "--i-have-preregistered 10.1234/x" in text
+    assert '--sealed-plan "$HERE/plan.sealed.json"' in text  # the copy equals the deposited header
+    assert (out / "inputs" / "plan.sealed.json").read_bytes() == deposit.read_bytes()
     files = [p for p in written(out / "inputs")] + [out / "README.md", out / "run_set.json"]
     for p in files:
         body = p.read_text(encoding="utf-8")

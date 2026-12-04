@@ -26,6 +26,8 @@ import json
 import pathlib
 import re
 
+from tsbench.core.toolnames import is_bash
+from tsbench.core.util import is_probe_folder
 from tsbench.score.extract import Transcript, is_progress_line, read_transcript
 
 CALLS = "calls.json"
@@ -310,7 +312,7 @@ def extract_code(transcript_path, write: bool = True, tr: Transcript | None = No
                     entries.append({"kind": "image", "name": fname, "path": fname, "sha256": _sha(data),
                                     "media_type": mime, "tool": tname, "bytes": len(data), "is_error": False,
                                     "exit": None, "result_excerpt": ""})
-        if tname == "Bash":
+        if is_bash(tname):
             cmd = str(inp.get("command") or "")
             if not cmd:
                 continue
@@ -352,7 +354,7 @@ def find_transcripts(root) -> list[pathlib.Path]:
     out = []
     for p in sorted(pathlib.Path(root).rglob("*.jsonl")):
         parts = set(p.parts)
-        if "_sandbox_probe" in parts or "views" in parts or p.name.startswith("plan"):
+        if any(is_probe_folder(x) for x in parts) or "views" in parts or p.name.startswith("plan"):
             continue
         if p.name == "transcript.jsonl" or re.search(r"-k\d+\.jsonl$", p.name):
             out.append(p)

@@ -611,9 +611,9 @@ def test_load_confirmatory_works_and_is_not_inspected():
 def test_load_rejects_unknown_split_version_and_tampering(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         load("all")
-    for version in ("v1", "v3"):  # task set v2 is the only version
-        with pytest.raises(ValueError):
-            load("pilot", version=version)
+    with pytest.raises(ValueError):  # v1 is refused; v3 (Study 2) loads
+        load("pilot", version="v1")
+    assert len(load("pilot", version="v3")) == 27
     import tsbench.tasks as pkg
     tampered = tmp_path / "tasks.jsonl"
     tampered.write_bytes(TASKS_PATH.read_bytes() + b"\n")
@@ -645,10 +645,15 @@ def test_the_error_messages_of_load_say_what_is_wrong(small_set):
     with pytest.raises(ValueError, match=r"^split must be one of \('pilot', 'confirmatory'\), got 'all'$"):
         pkg.load("all")
     for call in (pkg.tasks_path, pkg.hash_path):
-        with pytest.raises(ValueError, match=r"^version must be one of \('v2',\), got 'v1'$"):
+        with pytest.raises(ValueError, match=r"^version must be one of \('v2', 'v3'\), got 'v1'$"):
             call("v1")
-    with pytest.raises(ValueError, match=r"^version must be one of \('v2',\), got 'v3'$"):
-        pkg.load("pilot", version="v3")
+    # Study 2: v3 is a known version; without its files the loader says so
+    import pytest as _pt
+
+    with _pt.MonkeyPatch.context() as mp:
+        mp.setattr(pkg, "V3_DIR", "tasks/v3-missing")
+        with pytest.raises(ValueError, match=r"^task set v3 is not authored yet: no tasks/v3-missing/tasks\.jsonl$"):
+            pkg.load("pilot", version="v3")
     tasks.write_bytes(tasks.read_bytes() + b"\n")
     with pytest.raises(ValueError, match=r"^tasks\.jsonl \(v2\) does not match its tasks\.sha256; "
                                          r"regenerate or restore it$"):

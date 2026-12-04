@@ -11,6 +11,7 @@ import re
 
 from matplotlib.patches import FancyBboxPatch
 
+from tsbench.core.toolnames import is_bash
 from tsbench.figures import data
 from tsbench.figures.render import Built, Context, footer_text, reserve, setup
 
@@ -52,7 +53,7 @@ def bash_script(uses) -> list[str] | None:
     """Lines of the first Python heredoc of the run (None if there is none), cut at MAX_LINES."""
     from tsbench.score.artifacts import split_heredocs
     for u in uses:
-        if u.get("name") != "Bash":
+        if not is_bash(u.get("name")):
             continue
         cmd = str((u.get("input") or {}).get("command") or "")
         heredocs, _skel = split_heredocs(cmd)

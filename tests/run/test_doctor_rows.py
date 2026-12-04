@@ -59,8 +59,8 @@ def test_b_stack_row(monkeypatch):
     monkeypatch.setattr(doctor.b_stack, "ensure_b_stack", lambda venv, **kw: info)
     env = {"A": "1"}
     assert doctor.check_b_stack(env, "/override") == [
-        ("OK", "B stack", "/v python 3.14.7, numpy 1, scipy 2, sympy 3, matplotlib 4, no tanabesugano, no pip; "
-                          "digest abababababab")]
+        ("OK", "B stack", "/v python 3.14.7, numpy 1, scipy 2, sympy 3, matplotlib 4, no tanabesugano, "
+                          "pip shim (offline); digest abababababab")]
     assert seen == [(env, "/override", REPO_ROOT)]
 
 
@@ -107,7 +107,7 @@ def test_sandbox_check_reuses_a_record(monkeypatch, tmp_path, known_claude, dige
     seen = []
     rec = record(True)
 
-    def load(out, cv, settings_hash, b_digest, *, auth):
+    def load(out, cv, settings_hash, b_digest, *, auth, model=None):
         seen.append((out, cv, settings_hash, b_digest, auth))
         return rec
 
@@ -128,7 +128,7 @@ def test_sandbox_check_looks_up_the_probe_of_the_given_b_venv(monkeypatch, tmp_p
     """The probe record is keyed by the settings hash of the session, which renders them for the --b-venv."""
     seen = []
 
-    def load(out, cv, settings_hash, b_digest, *, auth):
+    def load(out, cv, settings_hash, b_digest, *, auth, model=None):
         seen.append(settings_hash)
         return None
 
@@ -144,7 +144,7 @@ def test_sandbox_check_looks_up_the_probe_of_the_given_b_venv(monkeypatch, tmp_p
 
 def test_sandbox_check_asks_for_the_direct_record_without_gateway(monkeypatch, tmp_path, known_claude, digest):
     seen = []
-    monkeypatch.setattr(doctor.sandbox, "load_reusable_probe", lambda *a, auth: seen.append(auth))
+    monkeypatch.setattr(doctor.sandbox, "load_reusable_probe", lambda *a, auth, model=None: seen.append(auth))
     doctor.check_sandbox({}, args(tmp_path), tmp_path, key_ok=True)
     assert seen == ["direct"]
 
@@ -265,7 +265,7 @@ def test_sandbox_check_passes_no_digest_for_a_broken_b_venv_path(monkeypatch, tm
     seen = []
     monkeypatch.setattr(doctor.b_stack, "b_venv_dir", broken)
     monkeypatch.setattr(doctor.sandbox, "load_reusable_probe",
-                        lambda out, cv, settings_hash, b_digest, *, auth: seen.append(b_digest))
+                        lambda out, cv, settings_hash, b_digest, *, auth, model=None: seen.append(b_digest))
     rows = doctor.check_sandbox({}, args(tmp_path), tmp_path, key_ok=True)
     assert seen == [None]
     assert rows[1][:2] == ("WARN", "sandbox probe")
@@ -317,3 +317,20 @@ def test_sandbox_settings_without_home_need_the_expanded_home(monkeypatch, tmp_p
     rows = doctor.check_sandbox({}, args(tmp_path), tmp_path, key_ok=True)
     assert rows[0] == ("FAIL", "sandbox settings",
                        "the real home is missing from denyRead; the key file folder is missing from denyRead")
+
+
+def test_a_gateway_probe_with_another_model_warns_that_the_runner_will_not_reuse_it(monkeypatch, tmp_path,
+                                                                                   known_claude, digest):
+    """`doctor --gateway --probe --model X` with X other than the fixed probe model makes a record that a gateway run
+    set does not reuse; doctor says so, and its reuse check asks for the fixed model's record."""
+    asked = []
+    monkeypatch.setattr(doctor.sandbox, "load_reusable_probe", lambda *a, **k: asked.append(k.get("model")))
+    monkeypatch.setattr(doctor.runner.Session, "create", lambda **kw: Session())
+    monkeypatch.setattr(doctor.sandbox_probe, "run_probe", lambda sess, out, **kw: record(True))
+    ns = argparse.Namespace(gateway=True, probe=True, model="qwen3.6-35b-a3b", out=str(tmp_path))
+    rows = doctor.check_sandbox({}, ns, tmp_path, key_ok=True)
+    assert asked == ["qwen3.5-397b-a17b"]
+    assert rows[-1] == ("WARN", "sandbox probe model", "made by qwen3.6-35b-a3b; a gateway run set reuses only a "
+                        "record of qwen3.5-397b-a17b and probes again")
+    ns.model = None
+    assert all(r[1] != "sandbox probe model" for r in doctor.check_sandbox({}, ns, tmp_path, key_ok=True))

@@ -10,6 +10,7 @@ import itertools
 import json
 import pathlib
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -329,8 +330,13 @@ def test_the_runner_records_a_binary_that_does_not_start_and_goes_on(tmp_path, m
 
 
 # ------------------------------------------------------------------ a quota stop does not hide a failure
-def test_an_aborted_cell_wins_over_the_quota_stop(tmp_path, monkeypatch):
-    """Waiting for the reset cannot fix an init mismatch: exit 1, not 75, although the quota also stopped the run."""
+def test_an_init_stop_wins_over_the_rate_limited_runs_before_it(tmp_path, monkeypatch):
+    """Waiting for the reset cannot fix an init mismatch: exit 1, not 75, although the runs before it ended in HTTP
+    429 and none was answered."""
+    from tsbench import plan as plan_mod
+
+    monkeypatch.setattr(plan_mod, "condition_order", lambda conds, *a: sorted(conds, reverse=True))  # C before A
+
     def execute(argv, prompt, env, transcript, cond, *a, **kw):
         if cond.key == "A":
             return runner.Outcome(events=[], init=None, mismatches=["wrong model"], result=None, exit_code=None,
@@ -340,7 +346,7 @@ def test_an_aborted_cell_wins_over_the_quota_stop(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "execute", execute)
     rc, out = run_a(tmp_path, limit=5, extra=("--conditions", "A,C"))
     m = manifest(out)
-    assert m["aborted_cells"] and m["stop"]["reason"] == "quota_exhausted"
+    assert m["aborted_cells"] and m["stop"]["reason"] == "init_abort" and m["counts"]["rate_limited"] == 1
     assert rc == 1
 
 
@@ -404,15 +410,30 @@ def test_three_api_errors_in_a_row_stop_the_run_and_the_exit_code_says_so(tmp_pa
     assert m["stop"] == {"reason": "api_errors", "scope": None, "after_runs": 3, "run_id": m["stop"]["run_id"]}
     assert m["counts"]["not_run_api_errors"] == 7 and m["finished"] is True
     err = capsys.readouterr().err
-    assert "3 run(s) in a row ended in an API error or without a result" in err and "--resume" in err
+    assert "3 run(s) in a row ended in an API error (" in err and "--resume" in err
 
 
-def test_runs_without_a_result_stop_the_run_too(tmp_path, monkeypatch):
-    """Hung calls: each burns the wall limit and ends without a result event."""
+def test_timeouts_in_a_row_do_not_stop_the_run(tmp_path, monkeypatch):
+    """Consecutive timeouts are outcomes of the model, not an outage: the consecutive-stop rule counts API errors only,
+    so ten timeouts in a row run all ten entries (nothing was answered, so the exit code is still 75).
+    Observed red against ea0f560: assert (75 == 75 and 3 == 10)."""
     calls_made = follow_failures(monkeypatch, [True] * 10, failure=no_result_outcome)
     rc, out = run_a(tmp_path, limit=10)
-    assert rc == runner.EX_TEMPFAIL and len(calls_made) == 3
-    assert manifest(out)["stop"]["reason"] == "api_errors"
+    assert rc == runner.EX_TEMPFAIL and len(calls_made) == 10
+    assert manifest(out)["stop"] is None
+
+
+def test_a_timeout_between_api_errors_neither_counts_nor_resets(tmp_path, monkeypatch):
+    """Observed red against ea0f560: assert 3 == 4 (the timeout counted as the third error)."""
+    seq = iter(["api", "api", "timeout", "api"] + ["api"] * 6)
+
+    def failure(transcript):
+        return no_result_outcome(transcript) if next(seq) == "timeout" else api_error_outcome(transcript)
+
+    calls_made = follow_failures(monkeypatch, [True] * 10, failure=failure)
+    rc, out = run_a(tmp_path, limit=10)
+    assert len(calls_made) == 4
+    assert manifest(out)["stop"]["reason"] == "api_errors" and manifest(out)["stop"]["after_runs"] == 3
 
 
 def test_an_answer_between_api_errors_starts_the_count_again(tmp_path, monkeypatch):
@@ -471,16 +492,54 @@ def test_resume_after_an_api_error_stop_runs_the_rest(tmp_path, monkeypatch):
     assert rc == 0 and m["stop"] is None and m["counts"]["done"] == 5
 
 
-def test_resume_after_a_hung_call_stop_keeps_the_timed_out_runs_and_runs_the_rest(tmp_path, monkeypatch):
-    """A run that hit the wall limit is an outcome: `--resume` does not sample it again, only the unrun ones."""
+def test_resume_keeps_the_timed_out_runs(tmp_path, monkeypatch):
+    """A run that hit the wall limit is an outcome: `--resume` does not sample it again."""
     follow_failures(monkeypatch, [True, True, True] + [False] * 7, failure=no_result_outcome)
     rc, out = run_a(tmp_path, limit=5)
-    assert rc == runner.EX_TEMPFAIL and manifest(out)["stop"]["reason"] == "api_errors"
-    hung = sorted(out.glob("*/A/medium/*.jsonl"))
+    assert rc == 0 and manifest(out)["stop"] is None and manifest(out)["counts"]["done"] == 5
+    hung = [p for p in sorted(out.glob("*/A/medium/*.jsonl")) if p.read_text(encoding="utf-8") == ""]
     assert len(hung) == 3 and all(runner.transcript_status(h) == (True, 0.0) for h in hung)
     monkeypatch.undo()
     monkeypatch.setenv("TSBENCH_429_MAX_RETRIES", "0")
     rc, out = run_a(tmp_path, limit=5, extra=("--resume",))
     m = manifest(out)
-    assert rc == 0 and m["stop"] is None and m["counts"]["done"] == 2
+    assert rc == 0 and m["stop"] is None and m["counts"]["skipped"] == 5 and m["counts"]["done"] == 0
     assert all(h.read_text(encoding="utf-8") == "" for h in hung) and not list(out.glob("*/A/medium/*.attempt*"))
+
+
+
+
+CREDIT_TEXT = ("API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your "
+               "credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or "
+               "purchase credits.\"}}")
+
+
+@pytest.mark.parametrize("status,text", [(400, CREDIT_TEXT), (402, "API Error: 402 Payment Required")],
+                         ids=["credit-400", "payment-402"])
+def test_exhausted_credit_is_an_api_error_that_stops_after_three_and_stays_resumable(tmp_path, monkeypatch, status,
+                                                                                      text):
+    """When the credit runs out before a guard, Anthropic answers HTTP 400 with "credit balance is too low" (the text
+    is in the claude 2.1.332 binary), a payment error 402 in other set-ups. Either is an API error: not evaluable, no
+    wrong answer, three in a row stop the invocation, the rest is `not_run_api_errors`, and `--resume` runs them.
+    Characterisation of behaviour that already holds (green from the start)."""
+    from tsbench.score.score import not_evaluable_reason
+
+    res = {"type": "result", "subtype": "success", "is_error": True, "api_error_status": status, "result": text,
+           "total_cost_usd": 0, "terminal_reason": "api_error"}
+    assert runner.is_api_error(res) and not runner.is_rate_limited(res)
+    assert not_evaluable_reason(SimpleNamespace(result=res)) == "api_error"
+
+    def failure(transcript):
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(json.dumps(res) + "\n", encoding="utf-8")
+        return runner.Outcome(events=[res], init=None, mismatches=[], result=res, exit_code=1, wall_s=0.0,
+                              stderr_tail="", timed_out=False, init_aborted=False)
+
+    calls_made = follow_failures(monkeypatch, [True] * 10, failure=failure)
+    rc, out = run_a(tmp_path, limit=10)
+    m = manifest(out)
+    assert rc == runner.EX_TEMPFAIL and len(calls_made) == 3 and m["stop"]["reason"] == "api_errors"
+    assert m["counts"]["not_run_api_errors"] == 7
+    monkeypatch.undo()
+    rc, out = run_a(tmp_path, limit=10, extra=("--resume",))
+    assert rc == 0 and manifest(out)["counts"]["done"] == 10

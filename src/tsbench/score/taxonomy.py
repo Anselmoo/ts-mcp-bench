@@ -17,8 +17,12 @@ __all__ = ["CATEGORIES", "GROSS_REL_ERR", "FAILURE_COLUMNS", "SCOPE_COLUMNS", "f
 
 CATEGORIES = ("correct", "no_result", "max_turns", "budget", "context_overflow", "api_error", "unparseable",
               "false_refusal", "missed_limit", "gross_error", "wrong_dq", "wrong_b", "wrong_c", "wrong_multiple",
-              "wrong_items")
+              "wrong_items", "no_point_error")
 GROSS_REL_ERR = 0.5
+# Answer schemas of task set v3. A required parameter of such an answer can have no relative error although a value
+# was judged: "undetermined" (or left out) where a value was required, a value where "undetermined" was required, an
+# interval, or a series (judged member by member). Such a wrong answer is `no_point_error`, not a parameter category.
+V3_SCHEMAS = ("fit_v3", "interval_v3", "series_v3")
 RETRIES_SUBTYPE = "error_max_structured_output_retries"
 _EPS = 1e-12  # same slack as numeric._EPS: an error exactly on the tolerance is not off
 FAILURE_COLUMNS = ["model", "condition", "effort", "category", "n", "share"]
@@ -104,6 +108,8 @@ def failure_category(row: dict, task: dict) -> str:
         if rel is not None and rel > GROSS_REL_ERR:
             return "gross_error"
     off = [p for p in required if _parameter_off(row, task, p)]
+    if task.get("answer_schema") in V3_SCHEMAS and any(_float(row.get(f"rel_err_{p.lower()}")) is None for p in off):
+        return "no_point_error"
     if len(off) == 1:
         return _PARAM_CATEGORY[off[0]]
     if not off:  # incorrect with nothing off: the out_of_scope flag was not a boolean, a format failure

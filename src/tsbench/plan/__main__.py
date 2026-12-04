@@ -16,25 +16,31 @@ def _fail(msg: str, code: int = 2) -> int:
 def cmd_build(a) -> int:
     """`build`: select the tasks, expand the spec and write the plan (sealed for confirmatory); returns the exit
     code."""
+    from tsbench import conditions
     from tsbench.conditions import argv as argv_mod
     from tsbench.conditions import b_stack
     try:
-        P.require_preregistration(a.split, a.preregistered)
+        snapshot = conditions.read_gateway_models(a.gateway_models) if a.gateway_models else None
+        P.require_preregistration(a.split, a.preregistered,
+                                  conditions=[c.strip() for c in a.conditions.split(",") if c.strip()])
         spec = P.spec_from_flags(split=a.split, models=a.models, conditions=a.conditions, efforts=a.effort, k=a.k,
                                  budget_usd=a.budget_usd, limit=a.limit, system_prompt_file=a.system_prompt_file,
-                                 gateway=a.gateway, k_from=a.k_from, stage=a.stage)
+                                 gateway=a.gateway, k_from=a.k_from, stage=a.stage, task_set=a.task_set)
         plan = P.build_from_spec(
             spec, b_venv=a.b_venv, claude_cli_version=P.claude_version_probe(),
             task_classes=[c.strip() for c in (a.task_class or "").split(",") if c.strip()],
             task_ids=[i.strip() for i in (a.task_ids or "").split(",") if i.strip()],
-            warn=lambda msg: print(f"WARNING: {msg}", file=sys.stderr))
-    except (P.PlanError, b_stack.BStackError) as e:
+            warn=lambda msg: print(f"WARNING: {msg}", file=sys.stderr), gateway_models=snapshot)
+    except (P.PlanError, b_stack.BStackError, conditions.GatewayModelsError) as e:
         return _fail(str(e))
     out = pathlib.Path(a.out_plan)
     if a.split == "pilot":
         digest = P.write_plan(plan, out)
         print(f"plan written: {out} runs={plan.header['n_runs']} plan_id={plan.plan_id} sha256={digest}")
         return 0
+    # the sealed header names the preregistration it is deposited with; a confirmatory run checks it (runner
+    # --sealed-plan). The plan_id is over the run records only, so this field does not change it.
+    plan.header["preregistration_doi"] = a.preregistered
     sealed = out.with_name(P.SEALED_NAME)
     P.write_sealed(plan, sealed)
     print(f"sealed plan written: {sealed} runs={plan.header['n_runs']} plan_id={plan.plan_id}")
@@ -79,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--k-from", type=int, default=None, dest="k_from",
                    help="first repetition (default 1): a stage of the staged design holds the layers k-from..k")
     b.add_argument("--stage", default=None, help="label of the stage, written into the plan's spec")
+    b.add_argument("--task-set", default="v2", choices=["v2", "v3"], dest="task_set",
+                   help="task set: v2 (Study 1, frozen) or v3 (Study 2)")
     b.add_argument("--budget-usd", required=True, type=float, dest="budget_usd")
     b.add_argument("--out-plan", required=True, dest="out_plan")
     b.add_argument("--limit", type=int, default=None)
@@ -87,6 +95,9 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--task-ids", default=None, dest="task_ids",
                    help="comma list of task ids: keep only these (applied after --task-class, before --limit)")
     b.add_argument("--gateway", action="store_true")
+    b.add_argument("--gateway-models", dest="gateway_models", default=None, metavar="FILE",
+                   help="with --gateway: a snapshot of the gateway's /v1/models (its JSON); the `input` list of each "
+                        "model decides whether it is text-only (no \"image\"); needed for condition C")
     b.add_argument("--b-venv", dest="b_venv", default=None, metavar="DIR",
                    help="venv of condition B whose digest the plan pins "
                         "(default: $TSBENCH_B_VENV or ~/.cache/tsbench/venv-B)")

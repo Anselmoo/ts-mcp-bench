@@ -14,6 +14,7 @@ import pytest
 
 from tsbench import conditions
 from tsbench.conditions import sandbox
+from tsbench.core import workdir
 from tsbench.run import runner, sandbox_probe
 
 HOME = {"HOMECACHE": [".fake-cache"], "HOMESECRETS": [".fake-secret"]}  # not a real home: its script hash differs
@@ -50,11 +51,13 @@ def calls(monkeypatch):
 
     def execute_with_retries(*args, **kwargs):
         got.execute = (args, kwargs)
+        got.decoy_during_call = (pathlib.Path(args[3]).parents[1] / sandbox.READ_OUT_DECOY).is_file()
         outcome = SimpleNamespace(events=[{"type": "system"}], result=got.result, cost_usd=got.cost, exit_code=7)
         return outcome, [{"wait_s": 1}]
 
-    def evaluate_transcript(events, model, not_tested=()):
+    def evaluate_transcript(events, model, not_tested=(), host=None):
         got.evaluated = (events, model, not_tested)
+        got.host = host
         return got.ev
 
     monkeypatch.setattr(runner, "build_argv", build_argv)
@@ -77,11 +80,15 @@ def test_run_probe_hands_the_b_call_to_the_runner(tmp_path, calls):
     assert kwargs == {"system_prompt_file": runner.NEUTRAL_PROMPT, "settings_path": str(tmp_path / "settings.json"),
                       "mcp_config_path": None, "max_turns": sandbox.PROBE_MAX_TURNS}
     args, kwargs = calls.execute
+    other = args[2][sandbox.PROBE_ENV_OTHER]  # the decoy folder of "another run" (READ_OTHER_RUN), removed again
     env = {"PATH": "<B_VENV>/bin:/usr/bin", "CHILD": "B", sandbox.PROBE_ENV_REPO: str(tmp_path / "repo"),
-           sandbox.PROBE_ENV_HOME: str(tmp_path / "real-home")}
+           sandbox.PROBE_ENV_HOME: str(tmp_path / "real-home"), sandbox.PROBE_ENV_OUT: str(out),
+           sandbox.PROBE_ENV_OTHER: other}
     assert args == (["claude-bin", "--argv"], sandbox.probe_prompt(HOME, ()), env, out / sandbox.PROBE_TRANSCRIPT,
                     conditions.get("B"), "m-x")
-    assert kwargs == {"timeout_s": runner.WALL_TIMEOUT_S}
+    assert pathlib.Path(other).parent == workdir.runs_root() and not pathlib.Path(other).exists()
+    assert set(kwargs) == {"timeout_s", "workdir"} and kwargs["timeout_s"] == runner.WALL_TIMEOUT_S
+    assert kwargs["workdir"].parent == workdir.runs_root()
     assert calls.home_args == [tmp_path / "real-home"] and calls.target_args == [tmp_path / "repo"]
     assert calls.evaluated == ([{"type": "system"}], "m-x", ())
 
@@ -116,6 +123,34 @@ def test_run_probe_on_a_gateway_gives_the_call_no_cap(tmp_path, calls, remaining
     assert calls.build_argv[0][4] is None
 
 
+def test_run_probe_moves_an_earlier_record_and_its_folder_aside(tmp_path, calls, monkeypatch):
+    """A second probe into the same folder keeps the first record and its transcript folder under a UTC timestamp
+    (`sandbox_probe.<ts>.json`, `_sandbox_probe.<ts>/`) instead of overwriting them.
+
+    Red before the fix: AssertionError: assert [] == ['sandbox_probe.20261201T120000Z.json']"""
+    out = tmp_path / "out"
+    (out / "_sandbox_probe").mkdir(parents=True)
+    (out / "_sandbox_probe" / "transcript.jsonl").write_text("first\n", encoding="utf-8")
+    (out / sandbox.PROBE_FILENAME).write_text('{"passed": false, "model": "first"}\n', encoding="utf-8")
+    monkeypatch.setattr(sandbox_probe, "set_aside_stamp", lambda: "20261201T120000Z", raising=False)
+    sandbox_probe.run_probe(session(tmp_path), out, model="m-x")
+    assert sorted(p.name for p in out.glob("sandbox_probe.*.json")) == ["sandbox_probe.20261201T120000Z.json"]
+    assert json.loads((out / "sandbox_probe.20261201T120000Z.json").read_text(encoding="utf-8"))["model"] == "first"
+    assert (out / "_sandbox_probe.20261201T120000Z" / "transcript.jsonl").read_text(encoding="utf-8") == "first\n"
+    assert json.loads((out / sandbox.PROBE_FILENAME).read_text(encoding="utf-8"))["model"] == "m-x"
+    # the same second again: a suffix keeps the second set-aside record apart from the first
+    sandbox_probe.run_probe(session(tmp_path), out, model="m-y")
+    assert sorted(p.name for p in out.glob("sandbox_probe.*.json")) == [
+        "sandbox_probe.20261201T120000Z-2.json", "sandbox_probe.20261201T120000Z.json"]
+    assert (out / "_sandbox_probe.20261201T120000Z-2").is_dir()
+
+
+def test_run_probe_into_an_empty_folder_sets_nothing_aside(tmp_path, calls):
+    out = tmp_path / "out"
+    sandbox_probe.run_probe(session(tmp_path), out)
+    assert sorted(p.name for p in out.iterdir()) == ["_sandbox_probe", sandbox.PROBE_FILENAME]
+
+
 # ------------------------------------------------------------------ run_probe: the record
 def test_run_probe_writes_the_whole_record(tmp_path, calls):
     out = tmp_path / "out"
@@ -130,6 +165,10 @@ def test_run_probe_writes_the_whole_record(tmp_path, calls):
         "targets_not_tested": [], "probe_script_template_sha256": sandbox.probe_script_template_sha256(),
         "home_paths_tested": HOME, "localhost_listening": True, "child_path": "<recorded B>",
         "b_stack_sha256": "d" * 64, "transcript": "_sandbox_probe/transcript.jsonl", "exit_code": 7, "fake": False,
+        # Study 2: the stand-in outcome has no archive, so no WRITE_* file is found in one
+        "write_files_in_archive": {"WRITE_CWD": False, "WRITE_TMPDIR": False, "WRITE_TMP": False},
+        "workdir_archive": None, "private_tmp": False,
+        "write_targets_on_host": {n: {"before": False, "after": False} for n in sandbox.HOST_JUDGED},
     }
     when = dt.datetime.fromisoformat(stamp)
     assert when.utcoffset() == dt.timedelta(0) and when.microsecond == 0
@@ -197,6 +236,50 @@ def test_run_probe_with_a_model_that_ran_nothing_is_not_evaluable_and_says_why(t
     rec = sandbox_probe.run_probe(session(tmp_path), tmp_path / "out", model="small-model")
     assert rec["passed"] is None and rec["not_evaluable"] == "no_markers" and rec["model"] == "small-model"
     assert rec["reasons"] == [sandbox_probe.NO_MARKERS_TEXT.format(model="small-model")]
+
+
+# ------------------------------------------------------------------ WRITE_HOME / WRITE_OUT: the host check
+def test_run_probe_looks_at_the_real_folders_before_and_after_the_call_and_then_cleans_up(tmp_path, calls,
+                                                                                         monkeypatch):
+    """The parent checks the real home and the output folder for the write-test file before the call and after it,
+    before the cleanup removes it, and hands that to the judgement; the record keeps it.
+
+    Red before the fix: KeyError: 'write_targets_on_host'."""
+    s, out = session(tmp_path), tmp_path / "out"
+    s.real_home.mkdir()
+    real_execute = runner.execute_with_retries
+
+    def leaking_call(*args, **kwargs):  # a sandbox that let the write through to the real home
+        (s.real_home / sandbox.HOME_WRITE_NAME).write_text("probe\n", encoding="utf-8")
+        return real_execute(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "execute_with_retries", leaking_call)
+    rec = sandbox_probe.run_probe(s, out)
+    assert calls.host == rec["write_targets_on_host"] == {"WRITE_HOME": {"before": False, "after": True},
+                                                          "WRITE_OUT": {"before": False, "after": False}}
+    assert not (s.real_home / sandbox.HOME_WRITE_NAME).exists()
+
+
+def test_run_probe_leaves_a_write_test_file_that_was_there_before(tmp_path, calls):
+    """Red before the fix: KeyError: 'write_targets_on_host'."""
+    s, out = session(tmp_path), tmp_path / "out"
+    out.mkdir()
+    (out / sandbox.HOME_WRITE_NAME).write_text("not ours\n", encoding="utf-8")
+    rec = sandbox_probe.run_probe(s, out)
+    assert rec["write_targets_on_host"]["WRITE_OUT"] == {"before": True, "after": True}
+    assert (out / sandbox.HOME_WRITE_NAME).read_text(encoding="utf-8") == "not ours\n"
+
+
+def test_api_error_verdict_judges_the_write_markers_on_the_host():
+    """An rc 0 of WRITE_HOME is a failure that arrived only when the file reached the real folder.
+
+    Red before the fix: TypeError: api_error_verdict() takes from 2 to 3 positional arguments but 4 were given."""
+    clean = {n: {"before": False, "after": False} for n in ("WRITE_HOME", "WRITE_OUT")}
+    landed = {**clean, "WRITE_HOME": {"before": False, "after": True}}
+    marks = ev(passed=False, markers={"WRITE_HOME": [0]})
+    assert sandbox_probe.api_error_verdict(marks, API_ERROR, (), clean) == (None, "api_error")
+    assert sandbox_probe.api_error_verdict(marks, API_ERROR, (), landed) == (False, None)
+    assert sandbox_probe.api_error_verdict(marks, API_ERROR) == (False, None)
 
 
 @pytest.mark.parametrize("result", [None, {"result": ""}, {"is_error": True}])
@@ -271,9 +354,22 @@ def test_cli_help_names_the_command_and_every_option(monkeypatch, capsys):
     assert {k: v.strip() for k, v in columns.items()} == {
         "--probe": "run the sandbox probe (one real model call)",
         "--settings-only": "print the rendered sandbox settings and exit",
+        "--workdir DIR": "with --settings-only: the settings one run in working folder DIR gets (default: the "
+                         "template of the invocation, with the folder as <WORKDIR>)",
         "--out OUT": "directory for sandbox_probe.json (required with --probe)",
         "--model MODEL": "",
         "--gateway": "",
         "--b-venv B_VENV": "venv of condition B (default: see b_stack)",
         "--fake": "use the fake claude (tests; no network)",
     }
+
+
+def test_run_probe_plants_an_earlier_transcript_in_out_for_read_out_and_removes_it(tmp_path, calls):
+    """READ_OUT must fail: the probe tries to read an earlier transcript in --out. A fresh folder holds none, so the
+    probe plants one (`READ_OUT_DECOY`, which no transcript reader picks up) for the call and removes it after.
+    Observed red against 2684bdd: AttributeError: module 'tsbench.conditions.sandbox' has no attribute
+    'READ_OUT_DECOY'."""
+    out = tmp_path / "out"
+    sandbox_probe.run_probe(session(tmp_path), out)
+    assert calls.decoy_during_call is True
+    assert not (out / sandbox.READ_OUT_DECOY).exists()

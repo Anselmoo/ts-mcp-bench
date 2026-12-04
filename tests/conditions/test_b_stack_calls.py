@@ -42,6 +42,11 @@ class Recorder:
         return done(cmd, rc=self.imports_rc, err=self.err)
 
 
+
+def shim_digest(venv):
+    """The digest of a valid venv-B: pins, installed packages and the pip shim."""
+    return b_stack.stack_digest(PINS, INSTALLED, b_stack.pip_shim_sha256(venv, b_stack.parse_pins(PINS)[0]))
+
 @pytest.fixture
 def pin_file(tmp_path):
     p = tmp_path / "b-stack.txt"
@@ -54,6 +59,9 @@ def venv(tmp_path):
     v = tmp_path / "venv-B"
     (v / "bin").mkdir(parents=True)
     (v / "bin" / "python").write_text("", encoding="utf-8")
+    # a valid venv-B of Study 2 carries the pip shim in its site-packages
+    (v / "lib" / "python3.14" / "site-packages").mkdir(parents=True)
+    b_stack.install_pip_shim(v, b_stack.parse_pins(PINS)[0])
     return v
 
 
@@ -68,7 +76,8 @@ def test_validate_calls_in_order(venv, pin_file):
         ([py, "-I", "-c", "import numpy, scipy, sympy, matplotlib"], {"timeout": 300}),
     ]
     assert info == {"path": str(venv), "bin": str(venv / "bin"), "python": "3.14.2",
-                    "packages": dict(sorted(INSTALLED.items())), "digest": b_stack.stack_digest(PINS, INSTALLED)}
+                    "packages": dict(sorted(INSTALLED.items())), "digest": shim_digest(venv),
+                    "pip_shim_sha256": b_stack.pip_shim_sha256(venv, b_stack.parse_pins(PINS)[0])}
 
 
 def test_validate_messages(venv, pin_file):
@@ -125,6 +134,7 @@ def test_ensure_creates_with_exact_commands(tmp_path, pin_file, monkeypatch):
             if "venv" in cmd:
                 (venv / "bin").mkdir(parents=True)
                 (venv / "bin" / "python").write_text("", encoding="utf-8")
+                (venv / "lib" / "python3.14" / "site-packages").mkdir(parents=True)
             return done(cmd)
         return inner(cmd, **kw)
 
@@ -276,11 +286,12 @@ def test_build_argv_whole_line():
 
 
 @pytest.mark.parametrize("cond,model,gateway,expected", [
-    ("C", "qwen3.8-27b", True, list(conditions.IMAGE_TOOLS)),
-    ("C", "qwen3.8-27b", False, []),
-    ("B", "qwen3.8-27b", True, []),
-    ("C", "gemma-4-31b-it", True, []),
+    ("C", "qwen3-coder-next", True, list(conditions.IMAGE_TOOLS)),
+    ("C", "qwen3-coder-next", False, []),
+    ("B", "qwen3-coder-next", True, []),
+    ("C", "qwen3.8-27b", True, []),
 ])
 def test_disallowed_tools(cond, model, gateway, expected):
-    assert conditions.disallowed_tools(cond, model, gateway) == expected
+    inputs = {"qwen3-coder-next": ["text"], "qwen3.8-27b": ["text", "image", "video"]}
+    assert conditions.disallowed_tools(cond, model, gateway, inputs) == expected
     assert conditions.IMAGE_TOOLS == ("mcp__tanabesugano__ts_plot_png", "mcp__tanabesugano__ts_emit_png")

@@ -13,6 +13,7 @@ from tsbench import conditions as cond_mod
 MODEL = "claude-haiku-5-5"
 PREFIX = cond_mod.MCP_TOOL_PREFIX
 SO = cond_mod.STRUCTURED_TOOL
+GOLDEN = cond_mod.golden_tool_names()  # what a 2.1.0 server lists (data/conditions/ts-tools-2.1.0.json)
 
 
 def init(tools, servers=(), model=MODEL, **kw):
@@ -45,13 +46,14 @@ def test_default_answer_schema_is_fit_and_its_aliases_agree():
 def test_unknown_names_say_what_the_choices_are():
     with pytest.raises(ValueError) as e:
         cond_mod.get("D")
-    assert str(e.value) == "unknown condition 'D'; choose from ['A', 'B', 'C']"
+    assert str(e.value) == "unknown condition 'D'; choose from ['A', 'B', 'C', 'C_named']"
     with pytest.raises(ValueError) as e:
         cond_mod.max_turns("D")
-    assert str(e.value) == "unknown condition 'D'; choose from ['A', 'B', 'C']"
+    assert str(e.value) == "unknown condition 'D'; choose from ['A', 'B', 'C', 'C_named']"
     with pytest.raises(ValueError) as e:
         cond_mod.get_answer_schema("nope")
-    assert str(e.value) == "unknown answer schema 'nope'; choose from ['batch', 'curve', 'diagram', 'fit', 'pairing']"
+    assert str(e.value) == ("unknown answer schema 'nope'; choose from ['batch', 'curve', 'diagram', 'fit', 'fit_v3', "
+                            "'interval_v3', 'pairing', 'series_v3']")
 
 
 def test_flags_without_their_file_name_the_condition():
@@ -76,7 +78,7 @@ def test_check_init_not_an_init_event():
 def test_check_init_a_good_init_has_no_problems():
     assert check("A", init([SO])) == []
     assert check("B", init(["Bash", SO])) == []
-    assert check("C", init([PREFIX + "ts_fit", SO], [{"name": "tanabesugano", "status": "connected"}])) == []
+    assert check("C", init([*GOLDEN, SO], [{"name": "tanabesugano", "status": "connected"}])) == []
 
 
 def test_check_init_without_lists_reports_each_and_goes_on():
@@ -98,26 +100,28 @@ def test_check_init_a_and_b_messages():
 def test_check_init_disallowed_tools_must_be_absent():
     ok = [{"name": "tanabesugano", "status": "connected"}]
     t = PREFIX + "ts_plot_png"
-    assert check("C", init([PREFIX + "ts_fit", t, SO], ok), disallowed=[t]) == [
+    rest = [n for n in GOLDEN if n != t]
+    assert check("C", init([*rest, t, SO], ok), disallowed=[t]) == [
         f"C: tools that were disallowed are in the init tool list: [{t!r}]"]
-    assert check("C", init([PREFIX + "ts_fit", SO], ok), disallowed=[t]) == []
+    assert check("C", init([*rest, SO], ok), disallowed=[t]) == []
 
 
 def test_check_init_c_messages():
-    assert check("C", init([SO])) == ["C: tool list is empty", "C: expected exactly one MCP server, got 0"]
+    assert check("C", init([SO])) == ["C: tool list is empty", f"C: golden tools missing from init: {GOLDEN!r}",
+                                      "C: expected exactly one MCP server, got 0"]
     ok = [{"name": "tanabesugano", "status": "connected"}]
-    assert check("C", init(["Bash", PREFIX + "x", SO], ok)) == [f"C: tools outside {PREFIX}*: ['Bash']"]
-    assert check("C", init([PREFIX + "x", SO], ok + ok)) == ["C: expected exactly one MCP server, got 2"]
-    assert check("C", init([PREFIX + "x", SO], [{"name": "other", "status": "pending"}])) == [
+    assert check("C", init(["Bash", *GOLDEN, SO], ok)) == [f"C: tools outside {PREFIX}*: ['Bash']"]
+    assert check("C", init([*GOLDEN, SO], ok + ok)) == ["C: expected exactly one MCP server, got 2"]
+    assert check("C", init([*GOLDEN, SO], [{"name": "other", "status": "pending"}])) == [
         "C: MCP server name must be 'tanabesugano', got 'other'",
         "C: MCP server status must be 'connected', got 'pending'"]
-    assert check("C", init([PREFIX + "x", SO], ["not a dict"])) == [
+    assert check("C", init([*GOLDEN, SO], ["not a dict"])) == [
         "C: MCP server name must be 'tanabesugano', got None", "C: MCP server status must be 'connected', got None"]
-    assert check("C", init([PREFIX + "x", SO], [{"name": "tanabesugano"}])) == [
+    assert check("C", init([*GOLDEN, SO], [{"name": "tanabesugano"}])) == [
         "C: MCP server status must be 'connected', got None"]
-    assert check("C", init([PREFIX + "x", SO], [{"status": "connected"}])) == [
+    assert check("C", init([*GOLDEN, SO], [{"status": "connected"}])) == [
         "C: MCP server name must be 'tanabesugano', got None"]
-    assert check("C", init([5, SO], ok)) == [f"C: tools outside {PREFIX}*: [5]"]
+    assert check("C", init([*GOLDEN, 5, SO], ok)) == [f"C: tools outside {PREFIX}*: [5]"]
 
 
 @pytest.mark.parametrize("name", ["fit", "curve", "batch", "pairing", "diagram"])
@@ -136,28 +140,28 @@ def _litellm_aliases() -> dict[str, str]:
 
 def test_the_litellm_aliases_are_parsed():
     assert _litellm_aliases()["gwdg-llama-3.1-8b"] == "meta-llama-3.1-8b-instruct"
-    assert len(_litellm_aliases()) == 8
+    assert _litellm_aliases() == cond_mod.GATEWAY_ALIASES
 
 
-@pytest.mark.parametrize("alias,native", sorted(_litellm_aliases().items()))
+INPUTS = {"meta-llama-3.1-8b-instruct": ["text"], "qwen3.8-27b": ["text", "image", "video"]}
+
+
+@pytest.mark.parametrize("alias,native", [("gwdg-llama-3.1-8b", "meta-llama-3.1-8b-instruct"),
+                                          ("gwdg-qwen3.8-27b", "qwen3.8-27b")])
 def test_a_litellm_alias_gets_the_rule_of_its_native_model(alias, native):
-    """The operator passes the `gwdg-*` alias as --model through the proxy; the text-only rule must still apply."""
-    assert cond_mod.disallowed_tools("C", alias, True) == cond_mod.disallowed_tools("C", native, True)
-    expected = list(cond_mod.IMAGE_TOOLS) if native in cond_mod.TEXT_ONLY_GATEWAY_MODELS else []
-    assert cond_mod.disallowed_tools("C", alias, True) == expected
+    """The operator passes the `gwdg-*` alias as --model through the proxy; the snapshot is looked up by the native id,
+    so the text-only rule still applies."""
+    assert cond_mod.disallowed_tools("C", alias, True, INPUTS) == cond_mod.disallowed_tools("C", native, True, INPUTS)
+    expected = [] if "image" in INPUTS[native] else list(cond_mod.IMAGE_TOOLS)
+    assert cond_mod.disallowed_tools("C", alias, True, INPUTS) == expected
     assert cond_mod.disallowed_tools("C", alias, False) == [] and cond_mod.disallowed_tools("B", alias, True) == []
-
-
-def test_every_gateway_alias_names_a_text_only_native_model():
-    assert set(cond_mod.GATEWAY_ALIASES.values()) <= cond_mod.TEXT_ONLY_GATEWAY_MODELS
-    assert set(cond_mod.GATEWAY_ALIASES) <= set(_litellm_aliases())
 
 
 def _ok_init(key):
     """An init event that satisfies exactly what `tools_expected(key)` says."""
     exp = cond_mod.tools_expected(key)
     if key == "C":
-        tools = [exp["mcp_prefix"] + "ts_fit"]
+        tools = list(exp["mcp_tools"])
         servers = [{"name": exp["mcp_servers"][0], "status": "connected"}]
     else:
         tools, servers = list(exp["tools"]), list(exp["mcp_servers"])

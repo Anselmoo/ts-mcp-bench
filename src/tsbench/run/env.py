@@ -18,7 +18,7 @@ from tsbench.core.trace import ENV_VAR as TRACE_ENV_VAR
 
 FAKE_PASSTHROUGH = ("FAKE_COST_USD", "FAKE_BAD_INIT", "FAKE_NO_RESULT", "FAKE_PROBE_LEAK",
                     "FAKE_PROBE_BASH_FAIL", "FAKE_PROBE_NO_STACK", "FAKE_PROBE_ESCAPE",
-                    "FAKE_429_FIRST", "FAKE_429_STATE", "FAKE_429_TEXT", "FAKE_STOP", TRACE_ENV_VAR)
+                    "FAKE_429_FIRST", "FAKE_429_STATE", "FAKE_429_TEXT", "FAKE_STOP", "FAKE_WRITE_HOOK", TRACE_ENV_VAR)
 
 
 class Abort(SystemExit):
@@ -128,7 +128,9 @@ def build_child_env(parent_env, *, home: str, config_dir: str, tmpdir: str, repo
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         # MCP startup of claude is non-blocking by default: init (and the first prompt) can be built before the
         # server connects, so C would race between "connected" and "pending". Blocking startup makes the tool list
-        # deterministic for the first prompt.
+        # deterministic for the first prompt. MCP_CONNECT_TIMEOUT_MS is how long that blocking start waits; the
+        # connect limit itself is MCP_TIMEOUT (unset: 30 s in claude 2.1.332), which is why condition C warms the
+        # server before each run (tsbench.run.mcp_warm).
         "MCP_CONNECTION_NONBLOCKING": "0",
         "MCP_CONNECT_TIMEOUT_MS": "30000",
     }

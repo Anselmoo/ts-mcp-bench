@@ -80,13 +80,13 @@ def test_boundaries_and_ignored_parameters():
 
 
 def test_every_category_is_reachable_and_in_precedence_order():
-    assert len(set(CATEGORIES)) == len(CATEGORIES) == 15
+    assert len(set(CATEGORIES)) == len(CATEGORIES) == 16
     # the order is the row order of failure_taxonomy.csv; wrong_items (curve, diagram, batch and pairing
-    # answers outside the tolerance) is category 15, last
+    # answers outside the tolerance) is category 15, no_point_error (a v3 answer without a point error) 16, last
     assert CATEGORIES == (
         "correct", "no_result", "max_turns", "budget", "context_overflow", "api_error", "unparseable",
         "false_refusal", "missed_limit", "gross_error", "wrong_dq", "wrong_b", "wrong_c", "wrong_multiple",
-        "wrong_items")
+        "wrong_items", "no_point_error")
     assert FAILURE_COLUMNS[-3:] == ["category", "n", "share"]
 
 
@@ -348,3 +348,26 @@ def test_a_run_that_failed_the_answer_schema_repeatedly_is_unparseable_not_an_ap
 def test_the_retries_subtype_is_unparseable_for_every_schema(t):
     r = row(is_error=True, result_subtype=RETRIES, unparseable=False, median_rel_error=0.9)
     assert failure_category(r, t) == "unparseable"
+
+
+@pytest.mark.parametrize("schema,r", [
+    ("fit_v3", row(rel_err_dq=NAN, rel_err_b=0.0)),           # Dq marked "undetermined" where a value was required
+    ("fit_v3", row(rel_err_dq=0.0, rel_err_b=NAN)),
+    ("interval_v3", row(rel_err_dq=NAN, rel_err_b=NAN)),       # an interval answer has no relative point error
+    ("series_v3", row(rel_err_dq=NAN, rel_err_b=NAN)),         # nor has a series (its members are judged one by one)
+])
+def test_a_wrong_v3_answer_without_a_point_error_has_its_own_category(schema, r):
+    """A required v3 parameter with no relative error ("undetermined", an interval, a series) is not a parameter
+    outside its tolerance: it lands in `no_point_error`, never in wrong_dq / wrong_b / wrong_multiple.
+
+    Red before the fix: AssertionError: assert 'wrong_dq' == 'no_point_error' ('wrong_b' for the second row,
+    'wrong_multiple' for the interval and series rows)."""
+    t = task(answer_schema=schema, **{"class": "K1_anchor"})
+    assert failure_category(r, t) == "no_point_error"
+    assert failure_category(csv_form(r), t) == "no_point_error"
+
+
+def test_a_wrong_v3_point_answer_keeps_the_parameter_categories():
+    t = task(answer_schema="fit_v3", **{"class": "K1_anchor"})
+    assert failure_category(row(rel_err_dq=0.03), t) == "wrong_dq"
+    assert failure_category(row(rel_err_dq=0.6, rel_err_b=NAN), t) == "gross_error"

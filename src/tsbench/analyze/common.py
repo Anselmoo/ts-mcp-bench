@@ -17,7 +17,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from tsbench.report.base import SPLITS, as_bool, split_refusal, split_tasks
+from tsbench.report.base import SPLITS, as_bool, split_refusal, split_tasks, tasks_of_runs
 from tsbench.score.extract import Transcript, read_transcript
 from tsbench.score.score import find_transcripts, run_id_of_path, score_row
 from tsbench.stats.hypotheses import clopper_pearson
@@ -47,9 +47,10 @@ def arguments(prog: str, doc: str, argv: list[str] | None) -> tuple[pathlib.Path
     return runs, out, args.split
 
 
-def load_tasks(split: str) -> dict:
-    """The task records of the split by id."""
-    return split_tasks(split)
+def load_tasks(split: str, runs: pathlib.Path | None = None) -> dict:
+    """The task records of the split by id, from the task set the run folder `runs` was planned with (v2 without one,
+    as `report.base.tasks_of_runs`)."""
+    return tasks_of_runs(runs, split) if runs is not None else split_tasks(split)
 
 
 def read_csv(path: pathlib.Path) -> list[dict]:

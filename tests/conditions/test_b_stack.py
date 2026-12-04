@@ -40,6 +40,11 @@ def fake_run(packages=None, pyver="3.14.2", tanabesugano=False, imports_ok=True,
     return run
 
 
+
+def shim_digest(venv):
+    """The digest of a valid venv-B: pins, installed packages and the pip shim."""
+    return b_stack.stack_digest(PINS, INSTALLED, b_stack.pip_shim_sha256(venv, b_stack.parse_pins(PINS)[0]))
+
 @pytest.fixture
 def pin_file(tmp_path):
     p = tmp_path / "b-stack.txt"
@@ -52,6 +57,9 @@ def venv(tmp_path):
     v = tmp_path / "venv-B"
     (v / "bin").mkdir(parents=True)
     (v / "bin" / "python").write_text("", encoding="utf-8")
+    # a valid venv-B of Study 2 carries the pip shim in its site-packages
+    (v / "lib" / "python3.14" / "site-packages").mkdir(parents=True)
+    b_stack.install_pip_shim(v, b_stack.parse_pins(PINS)[0])
     return v
 
 
@@ -196,7 +204,7 @@ def test_validate_describes_a_matching_venv(venv, pin_file):
     info = b_stack.validate(venv, pin_file, fake_run())
     assert info["path"] == str(venv) and info["bin"] == str(venv / "bin") and info["python"] == "3.14.2"
     assert info["packages"] == dict(sorted(INSTALLED.items()))
-    assert info["digest"] == b_stack.stack_digest(PINS, INSTALLED)
+    assert info["digest"] == shim_digest(venv)
 
 
 def test_validate_runs_every_probe_with_isolated_python(venv, pin_file):
@@ -246,7 +254,8 @@ def test_describe_computes_missing_parts_itself(venv, pin_file, monkeypatch):
     monkeypatch.setattr(b_stack, "python_version", lambda v, run=None: "3.14.0")
     info = b_stack.describe(venv, pin_file)
     assert info["python"] == "3.14.0" and info["packages"] == {"numpy": "1"}
-    assert info["digest"] == b_stack.stack_digest(PINS, {"numpy": "1"})
+    shim = b_stack.pip_shim_sha256(venv, b_stack.parse_pins(PINS)[0])
+    assert info["pip_shim_sha256"] == shim and info["digest"] == b_stack.stack_digest(PINS, {"numpy": "1"}, shim)
 
 
 def test_digest_if_present_returns_the_digest_or_none(venv, pin_file, monkeypatch):
@@ -345,7 +354,7 @@ def test_base_python_skips_a_candidate_that_vanished(uv_env, monkeypatch):
 def test_ensure_returns_a_valid_venv_without_creating_anything(venv, pin_file):
     calls = []
     info = b_stack.ensure_b_stack(venv, pin_file, run=fake_run(calls=calls))
-    assert info["digest"] == b_stack.stack_digest(PINS, INSTALLED)
+    assert info["digest"] == shim_digest(venv)
     assert not any("install" in c or "venv" in c for c in calls)
 
 
@@ -369,6 +378,7 @@ def test_ensure_creates_the_venv_and_installs_the_pins_from_outside(tmp_path, pi
             calls.append(cmd)
             (venv / "bin").mkdir(parents=True)
             (venv / "bin" / "python").write_text("", encoding="utf-8")
+            (venv / "lib" / "python3.14" / "site-packages").mkdir(parents=True)
             return done(cmd)
         if "pip" in cmd:
             calls.append(cmd)
@@ -380,7 +390,7 @@ def test_ensure_creates_the_venv_and_installs_the_pins_from_outside(tmp_path, pi
     info = b_stack.ensure_b_stack(venv, pin_file, run=run)
     assert calls[0] == ["/base/python3.14", "-m", "venv", "--without-pip", str(venv)]
     assert calls[1] == ["/usr/bin/uv", "pip", "install", "--python", str(venv / "bin" / "python"), "-r", str(pin_file)]
-    assert info["path"] == str(venv) and info["digest"] == b_stack.stack_digest(PINS, INSTALLED)
+    assert info["path"] == str(venv) and info["digest"] == shim_digest(venv)
 
 
 def test_ensure_reinstalls_into_an_existing_venv_with_wrong_pins(venv, pin_file, monkeypatch):

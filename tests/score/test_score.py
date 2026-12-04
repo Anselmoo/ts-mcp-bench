@@ -14,6 +14,12 @@ from tsbench.score import score as score_cli
 from tsbench.stats.hypotheses import load_rates
 from tsbench.tasks import load
 
+
+def usd(est: dict | None) -> float:
+    """The USD of a cost estimate that must exist."""
+    assert est is not None
+    return float(est["usd"])
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 FIX = REPO_ROOT / "src" / "tsbench" / "run" / "fake_cli_fixtures"
 
@@ -792,12 +798,14 @@ def test_summary_lines_exact_text():
         "no result event: 1",
         "rescued answers (last StructuredOutput call after a limit): 1",
         "not evaluable (excluded from the rates): api_error 2, rate_limited 1",
+        "cost (USD): runs 0.000000 + set-aside attempts 0.000000 = 0.000000",
         "unknown (task not in split): 1",
     ]
     assert score_cli.summary_lines({"rows": [], "unknown": []})[1:] == [
         "transcripts scored: 0", "unparseable: 0", "no result event: 0",
         "rescued answers (last StructuredOutput call after a limit): 0",
-        "not evaluable (excluded from the rates): 0", "unknown (task not in split): 0"]
+        "not evaluable (excluded from the rates): 0",
+        "cost (USD): runs 0.000000 + set-aside attempts 0.000000 = 0.000000", "unknown (task not in split): 0"]
 
 
 # ---------- main ----------
@@ -1071,3 +1079,91 @@ def test_scores_drift_prefers_the_manifest_hashes_for_a_changed_transcript(tmp_p
         _rid(t, 1): _sha(base / f"{t['id']}-k1.jsonl"), _rid(t, 2): "0" * 64, _rid(t, 3): _sha(
             base / f"{t['id']}-k3.jsonl")}}), encoding="utf-8")
     assert score_cli.scores_drift(runs, {t["id"]}) == {"changed": [_rid(t, 2)]}
+
+
+def test_a_run_without_a_result_event_reports_its_estimated_cost(tmp_path):
+    """A timeout has no result event and no reported cost. scores.csv gives it the cost its sidecar booked when that
+    is an estimate, else the estimate of its transcript's usage events (`cost_estimated` True), so that totals and
+    `plan estimate` count it. A run with a result keeps its reported cost (`cost_estimated` False); a model outside
+    the price table gets none.
+    Observed red against 59d70c3: assert None == 0.007253 ± 7.3e-09."""
+    from tsbench.core import pricing
+
+    events = [{"type": "system", "subtype": "init", "model": "claude-haiku-5-5"},
+              {"type": "system", "subtype": "thinking_tokens", "estimated_tokens_delta": 2000},
+              {"type": "assistant", "message": {"id": "m1", "model": "claude-haiku-5-5", "content": [], "usage": {
+                  "input_tokens": 10, "cache_creation_input_tokens": 50000, "cache_read_input_tokens": 0,
+                  "output_tokens": 3}}}]
+    est = usd(pricing.estimate_cost(events, "claude-haiku-5-5"))
+    t = task()
+    path = tmp_path / "claude-haiku-5-5" / "B" / "medium" / f"{t['id']}-k1.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    row, _ = score_cli.score_row(t, extract.read_transcript(path), path)
+    assert row["cost_usd"] == pytest.approx(est) and row["cost_estimated"] is True
+    assert row["evaluable"] is True and row["correct"] is False  # a timeout is evaluable and wrong
+    path.with_name(path.name[: -len(".jsonl")] + ".meta.json").write_text(
+        json.dumps({"cost_usd": 0.25, "cost_estimated": True}), encoding="utf-8")
+    row, _ = score_cli.score_row(t, extract.read_transcript(path), path)
+    assert row["cost_usd"] == 0.25 and row["cost_estimated"] is True
+    other = tmp_path / "gwdg-x" / "B" / "medium" / path.name
+    other.parent.mkdir(parents=True)
+    other.write_text(json.dumps({"type": "system", "subtype": "init"}) + "\n", encoding="utf-8")
+    row, _ = score_cli.score_row(t, extract.read_transcript(other), other)
+    assert row["cost_usd"] is None and row["cost_estimated"] is False
+    done = tmp_path / "claude-haiku-5-5" / "A" / "medium" / path.name
+    done.parent.mkdir(parents=True)
+    done.write_text(json.dumps(_result_event(total_cost_usd=0.5)) + "\n", encoding="utf-8")
+    row, _ = score_cli.score_row(t, extract.read_transcript(done), done)
+    assert row["cost_usd"] == 0.5 and row["cost_estimated"] is False
+
+
+def test_a_scores_row_holds_everything_the_analysis_needs(tmp_path):
+    """Nothing the analysis needs may live only in transcripts: the row carries the outcome, the model id the API
+    reported, the effort applied, the wall limit, every value of the answer (interval bounds too, and the whole answer
+    as JSON), the reference, interval and tolerance per parameter and the verdict per parameter.
+    Observed red against 44bae61: AssertionError: outcome (the column did not exist)."""
+    from tsbench.tasks import load
+
+    t = next(x for x in load("pilot", "v3") if x["answer_schema"] == "interval_v3")
+    p = tmp_path / "claude-haiku-5-5" / "C" / "medium" / f"{t['id']}-k1.jsonl"
+    p.parent.mkdir(parents=True)
+    ref = t["reference"]["Dq"]
+    answer = {"Dq": {"low": ref - 1, "high": ref + 1}, "B": {"low": 1.0, "high": 2.0}, "C": None,
+              "out_of_scope": False, "reason": "x"}
+    events = [{"type": "system", "subtype": "init", "model": "claude-haiku-5-5"},
+              {"type": "assistant", "message": {"id": "m", "model": "claude-haiku-5-5-20261101", "content": [],
+                                                "usage": {}}},
+              _result_event(structured_output=answer)]
+    p.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    p.with_name(p.name[: -len(".jsonl")] + ".meta.json").write_text(json.dumps(
+        {"outcome": "result", "wall_timeout_s": 1800, "argv": ["claude", "--effort", "medium"],
+         "reported_model": "claude-haiku-5-5"}), encoding="utf-8")
+    row, _ = score_cli.score_row(t, extract.read_transcript(p), p)
+    for col in ("outcome", "model_id", "effort_applied", "wall_timeout_s", "answer_json", "dq_low", "dq_high",
+                "ref_dq", "tol_dq", "ref_interval_json", "verdict_dq", "verdict_b", "verdicts_json"):
+        assert col in score_cli.SCORE_COLUMNS, col
+    assert row["outcome"] == "result" and row["model_id"] == "claude-haiku-5-5-20261101"
+    assert row["effort_applied"] == "medium" and row["wall_timeout_s"] == 1800
+    assert json.loads(row["answer_json"])["B"] == {"low": 1.0, "high": 2.0}
+    assert (row["dq_low"], row["dq_high"]) == (ref - 1, ref + 1) and row["ref_dq"] == ref
+    assert row["tol_dq"] == t["tolerance"]["Dq"] and json.loads(row["ref_interval_json"]) == t["reference_interval"]
+    assert row["verdict_dq"] == "within"
+
+
+def test_a_run_set_of_an_earlier_task_set_version_is_rescored_only_on_request_and_only_with_the_same_prompts(
+        tmp_path):
+    """The pilot and calibration were made before the task set was re-pinned (new references, same prompts). `tsbench
+    score` refuses such a folder; `--rescore-current-tasks` scores it against the current task set when every planned
+    prompt is still the current task's prompt, and writes `rescored.json` with both task hashes. A changed prompt is
+    still refused.
+    Observed red against 12e901e: SystemExit: 2 (argparse: unrecognized arguments: --rescore-current-tasks)."""
+    runs, _t = _mixed_runs(tmp_path)
+    man = runs / "MANIFEST.json"
+    m = json.loads(man.read_text(encoding="utf-8")) if man.exists() else {}
+    m["tasks_sha256"] = "0" * 64
+    man.write_text(json.dumps(m), encoding="utf-8")
+    assert score_cli.main(["--runs", str(runs)]) == 2
+    assert score_cli.main(["--runs", str(runs), "--rescore-current-tasks"]) == 0
+    note = json.loads((runs / "rescored.json").read_text(encoding="utf-8"))
+    assert note["run_set_tasks_sha256"] == "0" * 64 and note["current_tasks_sha256"]

@@ -1,10 +1,12 @@
 """Tests for tsbench.stats.hypotheses (no network, no LLM)."""
+import csv
 import json
 import math
 
 import numpy as np
 import pytest
 from scipy import stats
+from wilcoxon_oracle import brute_force
 
 from tsbench.stats.analysis import paired_rates
 from tsbench.stats.hypotheses import (
@@ -82,7 +84,7 @@ def test_wilcoxon_zero():
     assert wilcoxon_zero(np.zeros(6)) == 1.0
     assert wilcoxon_zero([]) == 1.0
     d = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, -0.05, 0.0])
-    assert wilcoxon_zero(d) == pytest.approx(stats.wilcoxon(d, zero_method="pratt").pvalue)
+    assert wilcoxon_zero(d) == pytest.approx(brute_force(d))
     # mirrors paired_rates on (a, b) with d = b - a
     a = np.array([0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 0.1])
     b = a + np.array([.3, .1, .2, -.1, .4, 0, .2])
@@ -109,7 +111,7 @@ def test_k3_rates_are_tested_on_a_grid_like_integer_counts():
         _, d = difference_in_differences(t, ("m", "ah", "e"), ("m", "al", "e"), ("m", "bh", "e"), ("m", "bl", "e"))
         assert np.array_equal(d, np.round(d_counts / 3, 9))
         if np.any(d_counts):
-            assert wilcoxon_zero(d) == pytest.approx(stats.wilcoxon(d_counts, zero_method="pratt").pvalue)
+            assert wilcoxon_zero(d) == pytest.approx(wilcoxon_zero(d_counts))
         else:
             assert wilcoxon_zero(d) == 1.0
         diff = b - a
@@ -120,7 +122,7 @@ def test_k3_rates_are_tested_on_a_grid_like_integer_counts():
             expect = (r[nz > 0].sum() - r[nz < 0].sum()) / r.sum()
         assert rank_biserial(a / 3, b / 3) == pytest.approx(expect)
         if np.any(diff):
-            assert wilcoxon_zero(b / 3 - a / 3) == pytest.approx(stats.wilcoxon(diff, zero_method="pratt").pvalue)
+            assert wilcoxon_zero(b / 3 - a / 3) == pytest.approx(wilcoxon_zero(diff))
 
 
 def test_primary_family_of_four_and_holm():
@@ -390,7 +392,7 @@ def test_rank_biserial_and_wilcoxon_zero_read_text_and_bool_inputs_as_numbers():
     assert rank_biserial(["0", "0", "0", "0", "0"], ["1", "2", "-3", "4", "0"]) == pytest.approx(0.4)
     assert rank_biserial([False, True, False], [True, True, True]) == 1.0
     assert wilcoxon_zero(["0.1", "0.2", "0.3", "-0.4", "0.5", "0.6", "0.7", "0.8"]) == pytest.approx(
-        stats.wilcoxon([0.1, 0.2, 0.3, -0.4, 0.5, 0.6, 0.7, 0.8], zero_method="pratt").pvalue)
+        brute_force([0.1, 0.2, 0.3, -0.4, 0.5, 0.6, 0.7, 0.8]))
     assert wilcoxon_zero([0.0, False, "0"]) == 1.0
 
 
@@ -400,9 +402,9 @@ def test_wilcoxon_zero_uses_the_pratt_zero_method():
     b = np.round(np.clip(a + rng.normal(0.1, 0.2, 12), 0, 1), 2)
     b[3] = a[3]                                                  # one zero difference
     d = np.round(b - a, 9)                                       # two-decimal rates: ties are decided on the grid
-    pratt = stats.wilcoxon(d, zero_method="pratt").pvalue
-    assert wilcoxon_zero(b - a) == pytest.approx(float(pratt))
-    assert pratt != pytest.approx(stats.wilcoxon(d, zero_method="wilcox").pvalue, abs=0.05)
+    pratt = brute_force(d)                                       # exact, zeros ranked (Pratt)
+    assert wilcoxon_zero(b - a) == pytest.approx(pratt)
+    assert pratt != pytest.approx(brute_force(d[d != 0]), abs=0.005)  # the zero method matters
 
 
 def test_cohen_kappa_with_unequal_marginals_and_a_single_shared_label():
@@ -883,12 +885,20 @@ def test_load_score_rows_keeps_a_rerun_after_a_not_evaluable_run(tmp_path, capsy
     assert capsys.readouterr().err == ""
 
 
-def test_help_names_the_55_task_confirmatory_split(capsys):
+def test_help_derives_the_study1_confirmatory_count_from_the_task_file(capsys):
+    """The help names the size of the Study 1 confirmatory split as the task file gives it, not as a typed number, and
+    says that it is the Study 1 split (this command refuses task set v3).
+
+    Red before the fix: AssertionError: assert 'Study 1 confirmatory split: 55' in 'usage: ... (confirmatory: 55)'.
+    """
+    from tsbench.tasks import load
+    n = len(load("confirmatory", "v2"))
     with pytest.raises(SystemExit):
         main(["--help"])
-    out = capsys.readouterr().out
-    assert "confirmatory: 55" in out
-    assert "--expect-tasks 55" in (hy.__doc__ or "")
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Study 1 confirmatory split: {n}" in out
+    source = pathlib.Path(hy.__file__).read_text(encoding="utf-8")
+    assert f"confirmatory: {n}" not in source and f"--expect-tasks {n}" not in source
 
 
 def test_main_scores_fails_loudly_when_expect_tasks_leaves_no_family(tmp_path, capsys):
@@ -998,3 +1008,23 @@ def test_cli_family_secondary_drops_h3_from_holm(tmp_path):
     assert res["family"] == "secondary"
     main(["--scores", str(p), "--expect-tasks", "12", "--out", str(out)])
     assert json.loads(out.read_text(encoding="utf-8"))["family"] == "primary"
+
+
+# ------------------------------------------------------------------ Study 1 only: Study 2 runs go to stats families
+def test_study2_scores_are_refused_and_pointed_to_stats_families(tmp_path, capsys):
+    """Red before the fix: `main` exited 0 and wrote hypotheses.json (H2 per model and H3, Holm over four, K5 included)
+    for scores of task set v3, a second primary family next to the preregistered one ("assert 0 == 2")."""
+    rows = []
+    for t in ("S2-P-K1_anchor-01", "S2-P-K5_undetermined-01"):
+        for m in (H, S, OPUS):
+            for c in "ABC":
+                rows.append({"model": m, "condition": c, "effort": "medium", "task_id": t, "k_index": "1",
+                             "evaluable": "True", "correct": str(c == "C")})
+    f = tmp_path / "scores.csv"
+    with open(f, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    out = tmp_path / "h.json"
+    assert main(["--scores", str(f), "--allow-incomplete", "--out", str(out)]) == 2
+    assert "tsbench stats families" in capsys.readouterr().err and not out.exists()

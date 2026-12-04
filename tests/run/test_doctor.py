@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tsbench import conditions as cond_mod
 from tsbench.conditions import sandbox
 from tsbench.core import util
 from tsbench.run import doctor, runner
@@ -178,14 +179,16 @@ def test_check_versions_fails_when_the_version_differs(monkeypatch):
     assert rows["claude CLI"] == ("OK", "2.1.3 (Claude Code) (expected 2.1.3)")
 
 
-def test_check_versions_ok_and_claude_mismatch_warns(monkeypatch):
+def test_check_versions_ok_and_claude_mismatch_fails(monkeypatch):
+    """Study 2 freezes the claude CLI: a mismatch was a WARN, it is a FAIL (H-0b)."""
     _installed(monkeypatch, "1.2.3")
     monkeypatch.setattr(doctor, "claude_version_string", lambda env=None: "2.0.0 (Claude Code)")
     rows = by_check(doctor.check_versions({}, {"tanabesugano": "1.2.3", "claude": "2.1.3"}))
     assert rows["tanabesugano"] == ("OK", "1.2.3")
     status, detail = rows["claude CLI"]
-    assert status == "WARN"
-    assert detail == "2.0.0 (Claude Code); differs from expected 2.1.3 (tools/expected-versions.txt)"
+    assert status == "FAIL"
+    assert detail == ("2.0.0 (Claude Code); claude version '2.0.0 (Claude Code)', the lock has 2.1.3 "
+                      "(tools/expected-versions.txt)")
 
 
 def test_check_versions_without_an_expected_claude_reports_unset(monkeypatch):
@@ -363,7 +366,8 @@ def test_handshake_starts_the_server_with_its_args_and_the_errlog(monkeypatch):
 def _server(monkeypatch, cfg=None):
     monkeypatch.setattr(doctor.runner, "find_mcp_command", lambda repo=None: "/bin/tsmcp")
     cfg = cfg or {"command": "/bin/tsmcp", "args": ["--stdio"]}
-    monkeypatch.setattr(doctor.runner, "render_ts_json", lambda command: {"mcpServers": {"tanabesugano": cfg}})
+    monkeypatch.setattr(doctor.runner, "render_ts_json",
+                        lambda command, stderr_log=None: {"mcpServers": {"tanabesugano": cfg}})
 
 
 def test_check_mcp_fails_when_the_server_binary_is_not_found(monkeypatch):
@@ -375,7 +379,7 @@ def test_check_mcp_fails_when_the_server_binary_is_not_found(monkeypatch):
 def test_check_mcp_fails_when_ts_json_cannot_be_rendered(monkeypatch):
     monkeypatch.setattr(doctor.runner, "find_mcp_command", lambda repo=None: "/bin/tsmcp")
 
-    def broken(command):
+    def broken(command, stderr_log=None):
         raise KeyError("tanabesugano")
 
     monkeypatch.setattr(doctor.runner, "render_ts_json", broken)
@@ -385,10 +389,10 @@ def test_check_mcp_fails_when_ts_json_cannot_be_rendered(monkeypatch):
 def test_check_mcp_reports_a_timeout(monkeypatch):
     _server(monkeypatch)
 
-    def slow(command, args, timeout_s):
+    def slow(command, args, timeout_s, fit_args=None):
         raise TimeoutError
 
-    monkeypatch.setattr(doctor, "list_server_tools", slow)
+    monkeypatch.setattr(doctor, "inspect_server", slow)
     rows = by_check(doctor.check_mcp(timeout_s=7))
     assert rows["ts.json"] == ("OK", "rendered, command /bin/tsmcp")
     assert rows["MCP handshake"] == ("FAIL", "no answer within 7 s")
@@ -397,12 +401,12 @@ def test_check_mcp_reports_a_timeout(monkeypatch):
 def test_check_mcp_reports_a_failed_handshake_with_the_server_notes(monkeypatch):
     _server(monkeypatch)
 
-    def broken(command, args, timeout_s):
+    def broken(command, args, timeout_s, fit_args=None):
         err = OSError("pipe closed")
         err.add_note("server stderr: traceback")
         raise err
 
-    monkeypatch.setattr(doctor, "list_server_tools", broken)
+    monkeypatch.setattr(doctor, "inspect_server", broken)
     status, detail = by_check(doctor.check_mcp())["MCP handshake"]
     assert status == "FAIL"
     assert detail == "OSError: pipe closed server stderr: traceback"
@@ -411,71 +415,82 @@ def test_check_mcp_reports_a_failed_handshake_with_the_server_notes(monkeypatch)
 def test_check_mcp_lets_a_keyboard_interrupt_through(monkeypatch):
     _server(monkeypatch)
 
-    def interrupted(command, args, timeout_s):
+    def interrupted(command, args, timeout_s, fit_args=None):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(doctor, "list_server_tools", interrupted)
+    monkeypatch.setattr(doctor, "inspect_server", interrupted)
     with pytest.raises(KeyboardInterrupt):
         doctor.check_mcp()
 
 
+def _golden_live(tools=None):
+    """A live listing equal to the golden file (optionally with other tools) and a 2.1.0 fit result."""
+    golden = cond_mod.load_golden_tools()
+    fit = {"Dq_source": "fitted", "B_source": "fitted", "C_source": "default", "Dq_estimator": "least_squares",
+           "Dq_nu1": 1740.0, "assumptions": [], "warnings": [], "minima": [{"lowest_rmse": True}],
+           "band_assignments": []}
+    return {**golden, "tools": golden["tools"] if tools is None else tools, "fit": fit, "fit_error": None}
+
+
 def test_check_mcp_names_the_missing_tools(monkeypatch):
     _server(monkeypatch)
-    monkeypatch.setattr(doctor, "list_server_tools", lambda command, args, timeout_s: ["ts_fit_spectrum", "other"])
-    assert by_check(doctor.check_mcp())["MCP tools"] == (
-        "FAIL", "2 tools; missing ts_terms_table_data, ts_supported_configs")
+    tools = {k: v for k, v in cond_mod.load_golden_tools()["tools"].items() if k == "ts_fit_spectrum"}
+    tools["other"] = {"props": [], "out_props": [], "out_schema": None}
+    monkeypatch.setattr(doctor, "inspect_server", lambda command, args, timeout_s, fit_args=None: _golden_live(tools))
+    status, detail = by_check(doctor.check_mcp())["MCP tools"]
+    assert status == "FAIL" and detail.startswith("2 tools; tools missing from the server: ts_compare_app, ")
+    assert detail.endswith("; tools the golden file does not have: other")
 
 
 def test_check_mcp_passes_the_args_from_the_rendered_config(monkeypatch):
     _server(monkeypatch, {"command": "/bin/other", "args": ["-m", "srv"]})
     seen = {}
 
-    def lister(command, args, timeout_s):
-        seen.update(command=command, args=args, timeout=timeout_s)
-        return list(doctor.REQUIRED_TOOLS)
+    def inspect(command, args, timeout_s, fit_args=None):
+        seen.update(command=command, args=args, timeout=timeout_s, fit_args=fit_args)
+        return _golden_live()
 
-    monkeypatch.setattr(doctor, "list_server_tools", lister)
+    monkeypatch.setattr(doctor, "inspect_server", inspect)
     rows = by_check(doctor.check_mcp(timeout_s=3))
-    assert seen == {"command": "/bin/other", "args": ["-m", "srv"], "timeout": 3}
+    assert seen == {"command": "/bin/other", "args": ["-m", "srv"], "timeout": 3, "fit_args": doctor.FIT_PROBE_ARGS}
     assert rows["ts.json"] == ("OK", "rendered, command /bin/other")
-    assert rows["MCP tools"] == ("OK", "3 tools; ts_fit_spectrum, ts_terms_table_data, ts_supported_configs present")
+    assert rows["MCP tools"] == ("OK", "22 tools; names equal conditions/ts-tools-2.1.0.json")
 
 
 def test_check_mcp_passes_no_args_when_the_config_has_none(monkeypatch):
     _server(monkeypatch, {"command": "/bin/other"})
     seen = {}
 
-    def lister(command, args, timeout_s):
+    def inspect(command, args, timeout_s, fit_args=None):
         seen.update(command=command, args=args)
-        return list(doctor.REQUIRED_TOOLS)
+        return _golden_live()
 
-    monkeypatch.setattr(doctor, "list_server_tools", lister)
-    assert doctor.check_mcp() == [
-        ("OK", "ts.json", "rendered, command /bin/other"),
-        ("OK", "MCP tools", "3 tools; ts_fit_spectrum, ts_terms_table_data, ts_supported_configs present")]
+    monkeypatch.setattr(doctor, "inspect_server", inspect)
+    assert [r[:2] for r in doctor.check_mcp()] == [("OK", "ts.json"), ("OK", "MCP serverInfo"), ("OK", "MCP tools"),
+                                                  ("OK", "MCP schema"), ("OK", "MCP fit provenance")]
     assert seen == {"command": "/bin/other", "args": []}
 
 
 def test_check_mcp_joins_every_server_note_with_one_space(monkeypatch):
     _server(monkeypatch)
 
-    def broken(command, args, timeout_s):
+    def broken(command, args, timeout_s, fit_args=None):
         err = OSError("pipe closed")
         err.add_note("first")
         err.add_note("second")
         raise err
 
-    monkeypatch.setattr(doctor, "list_server_tools", broken)
+    monkeypatch.setattr(doctor, "inspect_server", broken)
     assert by_check(doctor.check_mcp())["MCP handshake"] == ("FAIL", "OSError: pipe closed first second")
 
 
 def test_check_mcp_cuts_a_long_error_message_at_160_characters(monkeypatch):
     _server(monkeypatch)
 
-    def broken(command, args, timeout_s):
+    def broken(command, args, timeout_s, fit_args=None):
         raise RuntimeError("m" * 200)
 
-    monkeypatch.setattr(doctor, "list_server_tools", broken)
+    monkeypatch.setattr(doctor, "inspect_server", broken)
     assert by_check(doctor.check_mcp())["MCP handshake"] == ("FAIL", "RuntimeError: " + "m" * 160)
 
 
@@ -690,6 +705,70 @@ def test_marker_rows_without_markers_report_every_marker_missing():
     assert {detail for _, _, detail in rows} == {"missing"}
 
 
+def _probe_markers(**over):
+    return {**{n: [0] for n in sandbox.MUST_BE_ZERO}, **{n: [1] for n in sandbox.MUST_FAIL}, **over}
+
+
+HOST_CLEAN = {n: {"before": False, "after": False} for n in sandbox.HOST_JUDGED}
+
+
+def test_marker_rows_judge_write_home_and_write_out_on_the_host_like_the_probe_record():
+    """The second paid probe passed (record `passed: true`: WRITE_HOME rc 0 into the sandbox's tmpfs mask, nothing on
+    the host), yet doctor printed "FAIL marker WRITE_HOME rc=0" and "summary: 1 FAIL": its rows used the exit-code rule.
+
+    Red before the fix: AssertionError: assert ('FAIL', 'rc=0 (must be non-zero)') == ('OK', 'rc=0; judged on the
+    host: absent from the real folder before and after the probe')."""
+    rec = {"passed": True, "markers": _probe_markers(WRITE_HOME=[0]), "write_targets_on_host": HOST_CLEAN}
+    rows = doctor._marker_rows(rec)
+    by = by_check(rows)
+    assert by["  marker WRITE_HOME"] == ("OK", "rc=0; judged on the host: absent from the real folder before and "
+                                         "after the probe")
+    assert by["  marker WRITE_OUT"] == ("OK", "rc=1; judged on the host: absent from the real folder before and "
+                                        "after the probe")
+    assert not [r for r in rows if r[0] == "FAIL"]
+
+
+@pytest.mark.parametrize("seen,why", [
+    ({"before": False, "after": True}, f"WRITE_HOME rc=[1]: {sandbox.HOME_WRITE_NAME} reached the real folder"),
+    ({"before": True, "after": True}, f"WRITE_HOME: {sandbox.HOME_WRITE_NAME} was in the real folder before the "
+                                      "probe, so the write cannot be judged; remove it and probe again"),
+])
+def test_marker_rows_fail_a_host_judged_marker_with_the_probe_records_reason(seen, why):
+    """Red before the fix: AssertionError: assert ('OK', 'rc=1 (must be non-zero)') == ('FAIL', ...)."""
+    rec = {"markers": _probe_markers(), "write_targets_on_host": {**HOST_CLEAN, "WRITE_HOME": seen}}
+    assert by_check(doctor._marker_rows(rec))["  marker WRITE_HOME"] == ("FAIL", why)
+
+
+def test_marker_rows_of_a_record_without_a_host_check_keep_the_exit_code_rule():
+    """A record from before the host check (the first paid probe) has no `write_targets_on_host`.
+
+    Red before the fix: none; this pins the old behaviour for such records."""
+    by = by_check(doctor._marker_rows({"markers": _probe_markers(WRITE_HOME=[0])}))
+    assert by["  marker WRITE_HOME"] == ("FAIL", "rc=0 (must be non-zero)")
+    assert by["  marker WRITE_OUT"] == ("OK", "rc=1 (must be non-zero)")
+
+
+def test_doctor_summary_of_a_reused_passing_record_has_no_fail_from_a_host_judged_marker(clean_env, tmp_path,
+                                                                                         monkeypatch, capsys):
+    """The whole doctor: a reused passing record whose WRITE_HOME was rc 0 with nothing on the host gives no FAIL row
+    and no FAIL in the summary.
+
+    Red before the fix: AssertionError: the rows held ('FAIL', '  marker WRITE_HOME', 'rc=0 (must be non-zero)')."""
+    import json
+
+    monkeypatch.setattr(doctor, "claude_version_string", lambda env=None: "9.9.9 (Claude Code)")
+    monkeypatch.setattr(doctor.b_stack, "digest_if_present", lambda venv, *a, **k: "ab" * 32)
+    rec = {"passed": True, "fake": False, "claude_version": "9.9.9 (Claude Code)",
+           "settings_sha256": sandbox.settings_sha256(REPO_ROOT), "b_stack_sha256": "ab" * 32,
+           "probe_script_sha256": sandbox.probe_script_sha256(), "auth_mode": "direct",
+           "markers": _probe_markers(WRITE_HOME=[0]), "write_targets_on_host": HOST_CLEAN}
+    (tmp_path / sandbox.PROBE_FILENAME).write_text(json.dumps(rec), encoding="utf-8")
+    rows = doctor.check_sandbox({}, doctor.parse_args(["--out", str(tmp_path)]), tmp_path, key_ok=False)
+    fails = [r for r in rows if r[0] == "FAIL"]
+    assert statuses(rows)["sandbox probe"] == "OK"
+    assert not fails, f"the rows held {fails[0]}"
+
+
 # ---------------------------------------------------------------- key file
 def test_key_file_row_reports_an_existing_key_file_without_reading_it(tmp_path, monkeypatch):
     key = tmp_path / "home" / ".config" / "tsbench" / "env"
@@ -728,22 +807,24 @@ def test_run_checks_collects_every_check_in_order(monkeypatch, tmp_path):
     monkeypatch.setattr(doctor, "check_mcp", stub("mcp", [("WARN", "mcp", "c")]))
     monkeypatch.setattr(doctor, "check_b_stack", stub("b", [("OK", "b", "d")]))
     monkeypatch.setattr(doctor, "check_sandbox", stub("sandbox", [("FAIL", "sandbox", "e")]))
+    monkeypatch.setattr(doctor, "check_git_tree", stub("tree", [("OK", "git tree", "clean")]))
     monkeypatch.setattr(doctor.runner, "missing_env", lambda env, gateway: ["KEY"])
     args = argparse.Namespace(gateway=False, b_venv="/v", out=str(tmp_path))
     env = {"HOME": "/h"}
     rows = doctor.run_checks(args, env)
-    assert [r[1] for r in rows] == ["env", "key", "versions", "mcp", "b", "sandbox"]
+    assert [r[1] for r in rows] == ["env", "key", "versions", "git tree", "mcp", "b", "sandbox"]
     names = [c[0] for c in calls]
-    assert names == ["env", "key", "versions", "mcp", "b", "sandbox"]
+    assert names == ["env", "key", "versions", "tree", "mcp", "b", "sandbox"]
     assert calls[0][1] == (env, False)
     assert calls[1][1] == (env,)
     assert calls[2][1] == (env, {"claude": "1"})
-    assert calls[4][1] == (env, "/v")
-    assert calls[5][1] == (env, args, tmp_path.resolve(), False)  # missing_env was non-empty: key_ok False
+    assert calls[5][1] == (env, "/v")
+    assert calls[6][1] == (env, args, tmp_path.resolve(), False)  # missing_env was non-empty: key_ok False
 
 
 def _stub_checks(monkeypatch, calls):
-    for name in ("check_env", "check_key_file", "check_versions", "check_mcp", "check_b_stack", "check_sandbox"):
+    for name in ("check_env", "check_key_file", "check_versions", "check_git_tree", "check_mcp", "check_b_stack",
+                 "check_sandbox"):
         monkeypatch.setattr(doctor, name, lambda *a, _name=name, **kw: calls.append((_name, a)) or [])
     monkeypatch.setattr(doctor, "load_expected", lambda: {})
 
@@ -767,7 +848,7 @@ def test_run_checks_accepts_a_namespace_without_b_venv(monkeypatch, tmp_path):
     env = {"A": "1"}
     assert doctor.run_checks(args, env) == []
     assert calls == [("check_env", (env, False)), ("check_key_file", (env,)), ("check_versions", (env, {})),
-                     ("check_mcp", ()),
+                     ("check_git_tree", ()), ("check_mcp", ()),
                      ("check_b_stack", (env, None)), ("check_sandbox", (env, args, tmp_path.resolve(), True))]
 
 
@@ -814,11 +895,8 @@ def test_parse_args_probe_needs_an_explicit_out(capsys):
     assert "--probe writes sandbox_probe.json into --out" in capsys.readouterr().err
 
 
-def test_parse_args_gateway_probe_needs_a_model(capsys):
-    with pytest.raises(SystemExit) as info:
-        doctor.parse_args(["--gateway", "--probe", "--out", "o"])
-    assert info.value.code == 2
-    assert "--gateway --probe needs --model" in capsys.readouterr().err
+def test_parse_args_gateway_probe_takes_the_runner_probe_model_by_default():
+    assert doctor.parse_args(["--gateway", "--probe", "--out", "o"]).model is None  # the runner's gateway probe model
     assert doctor.parse_args(["--probe", "--out", "o"]).model is None  # direct mode: the probe default model
 
 
@@ -840,7 +918,8 @@ def test_main_prints_the_table_then_the_summary(monkeypatch, capsys):
     "--gateway check the gateway variables instead of the API key",
     "--probe make the paid sandbox probe call (one small model call) when no passing record can be reused; "
     "needs --out",
-    "--model MODEL model id of the probe call (needed with --gateway --probe; default: the Haiku probe model)",
+    "--model MODEL model id of the probe call (default: the runner's probe model, Haiku direct, qwen3.5-397b-a17b "
+    "with --gateway)",
     "--b-venv DIR venv of condition B (default: $TSBENCH_B_VENV or ~/.cache/tsbench/venv-B)",
     "--out OUT runner output dir holding sandbox_probe.json (default: runs, read only; --probe needs it "
     "explicit)",
@@ -913,8 +992,7 @@ def test_mcp_handshake_lists_required_tools():
     command = runner.find_mcp_command(REPO_ROOT)
     assert command is not None
     names = doctor.list_server_tools(command, [], timeout_s=60)
-    for tool in doctor.REQUIRED_TOOLS:
-        assert tool in names
+    assert sorted(names) == sorted(n.removeprefix(cond_mod.MCP_TOOL_PREFIX) for n in cond_mod.golden_tool_names())
     rows = doctor.check_mcp()
     assert statuses(rows)["MCP tools"] == "OK"
     assert statuses(rows)["ts.json"] == "OK"
@@ -1007,3 +1085,17 @@ def test_module_runs_as_a_script_and_exits_with_the_code_of_main(monkeypatch, ca
         with pytest.raises(SystemExit) as e:
             runpy.run_module("tsbench.run.doctor", run_name="__main__")
     assert e.value.code == 0 and "usage:" in capsys.readouterr().out
+
+
+def test_doctor_shows_whether_the_working_tree_is_clean(monkeypatch):
+    """A confirmatory run refuses a dirty tree; doctor shows the state beforehand (WARN, since a pilot run may go on).
+    Observed red against f3c5b92: AttributeError: <module 'tsbench.run.doctor' from '.../doctor.py'> has no attribute
+    'check_git_tree'."""
+    monkeypatch.setattr(doctor.runner, "tree_status", lambda repo=None: [])
+    assert doctor.check_git_tree() == [("OK", "git tree", "clean")]
+    monkeypatch.setattr(doctor.runner, "tree_status", lambda repo=None: ["?? a.code-workspace"])
+    (row,) = doctor.check_git_tree()
+    assert row[0] == "WARN" and "1 path(s): ?? a.code-workspace" in row[2] and "confirmatory" in row[2]
+    monkeypatch.setattr(doctor.runner, "tree_status", lambda repo=None: None)
+    (row,) = doctor.check_git_tree()
+    assert row[0] == "WARN" and "no answer" in row[2]

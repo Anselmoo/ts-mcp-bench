@@ -40,6 +40,7 @@ def taskset(tmp_path, monkeypatch):
                           "pilot": sha(PILOT_TEXT), "confirmatory": sha(CONF_TEXT)})
     monkeypatch.setattr(verify, "TASKS_PATH", tasks)
     monkeypatch.setattr(verify, "HASH_PATH", hashes)
+    monkeypatch.setattr(verify, "V3_FILES", None, raising=False)  # these tests look at one task set
     return tasks, hashes
 
 
@@ -121,8 +122,11 @@ def test_unknown_argument_is_refused(taskset, capsys):
 
 
 def test_committed_task_set_verifies(capsys):
+    """Both committed task sets: v2 (three lines) and v3 (three lines named v3/...)."""
     assert verify.main([]) == 0
-    assert [v[0] for v in lines(capsys).values()] == ["OK", "OK", "OK"]
+    got = lines(capsys)
+    assert list(got) == ["tasks.jsonl", "pilot", "confirmatory", "v3/tasks.jsonl", "v3/pilot", "v3/confirmatory"]
+    assert {v[0] for v in got.values()} == {"OK"}
 
 
 # ----------------------------------------------------------------------------- the command line and the file formats
@@ -134,7 +138,7 @@ def test_help_names_the_command_and_describes_it(capsys, monkeypatch):
     assert exc.value.code == 0
     out = capsys.readouterr().out
     assert out.startswith("usage: tsbench tasks verify [-h]")
-    assert ("`tsbench tasks verify`: check the committed task set against its hash file; print counts and hashes, "
+    assert ("`tsbench tasks verify`: check both task sets against their hash files; print counts and hashes, "
             "never content.\n") in out
 
 
@@ -156,6 +160,7 @@ def test_non_ascii_text_is_hashed_as_utf8_whatever_the_locale(taskset, ascii_pyt
         "import pathlib, sys\n"
         "from tsbench.tasks import verify\n"
         "verify.TASKS_PATH, verify.HASH_PATH = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+        "verify.V3_FILES = None\n"
         "sys.exit(verify.main([]))\n"
     )
     done = ascii_python(code, tasks, hashes)
@@ -172,9 +177,31 @@ def test_running_the_module_as_a_script_exits_with_the_result_of_main(taskset, c
     monkeypatch.setattr(pkg, "HASH_PATH", hashes)
     with pytest.raises(SystemExit) as exc:
         runpy.run_module("tsbench.tasks.verify", run_name="__main__")
-    assert exc.value.code == 0
-    assert [v[0] for v in lines(capsys).values()] == ["OK", "OK", "OK"]
+    assert exc.value.code == 0  # the re-executed module also checks the committed v3 set
+    assert [v[0] for v in lines(capsys).values()] == ["OK"] * 6
     write_hashes(hashes, {"tasks.jsonl": sha("wrong"), "pilot": sha(PILOT_TEXT), "confirmatory": sha(CONF_TEXT)})
     with pytest.raises(SystemExit) as exc:
         runpy.run_module("tsbench.tasks.verify", run_name="__main__")
     assert exc.value.code == 1
+
+
+def test_the_v3_task_set_is_pinned_too(taskset, tmp_path, monkeypatch, capsys):
+    """Both task sets, both splits each. Observed red against f1990f0: KeyError: 'v3/tasks.jsonl' (verify read
+    task set v2 only)."""
+    v3dir = tmp_path / "v3"
+    v3dir.mkdir()
+    t3 = v3dir / "tasks.jsonl"
+    t3.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in (PILOT_A, CONF, PILOT_B)) + "\n",
+                  encoding="utf-8")
+    h3 = v3dir / "tasks.sha256"
+    write_hashes(h3, {"tasks.jsonl": hashlib.sha256(t3.read_bytes()).hexdigest(), "pilot": sha(PILOT_TEXT),
+                      "confirmatory": sha(CONF_TEXT)})
+    monkeypatch.setattr(verify, "V3_FILES", (t3, h3), raising=False)
+    assert verify.main([]) == 0
+    got = lines(capsys)
+    assert got["v3/tasks.jsonl"][:2] == ("OK", 3) and got["v3/pilot"][:2] == ("OK", 2)
+    assert got["v3/confirmatory"][:2] == ("OK", 1) and got["tasks.jsonl"][0] == "OK"
+    write_hashes(h3, {"tasks.jsonl": hashlib.sha256(t3.read_bytes()).hexdigest(), "pilot": "0" * 64,
+                      "confirmatory": sha(CONF_TEXT)})
+    assert verify.main([]) == 1
+    assert lines(capsys)["v3/pilot"][0] == "FAIL"

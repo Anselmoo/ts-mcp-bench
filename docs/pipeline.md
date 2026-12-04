@@ -10,9 +10,9 @@ it; the layer rule is enforced by `tests/test_layers.py`:
 | task set | `tsbench.tasks` | `tsbench tasks generate`, `tsbench tasks verify` | the literature tables (`data/literature/`) and the class modules (`tasks/classes/`) | `data/tasks/tasks.jsonl`, `tasks.sha256`, `rubric.md` |
 | conditions | `tsbench.conditions` | `tsbench env b-stack`, `tsbench env sandbox` | `data/conditions/` (`ts.json`, `b-stack.txt`), `data/prompts/`, `data/schemas/` | the B venv outside the repository; sandbox settings |
 | plan | `tsbench.plan` | `tsbench plan build`, `plan validate`, `plan estimate` | task set, conditions | `plan.jsonl` (+ `plan.sha256`, `plan.md`); `plan.sealed.json` for a confirmatory plan |
-| run | `tsbench.run` | `tsbench run` | the plan only | transcripts, sidecars, `MANIFEST.json`, `inputs/`, `README.md`, `run_set.json` |
+| run | `tsbench.run` | `tsbench run` | the plan only (confirmatory: `--plan` with the clear plan and `--sealed-plan` with the sealed header deposited with the preregistration, and, unless it runs through a gateway, `--cost-samples` with the pilot and calibration run sets the budget reserve is estimated from; the flags form is refused) | transcripts, sidecars, `MANIFEST.json`, `inputs/`, `README.md`, `run_set.json` |
 | score | `tsbench.score` | `tsbench score`, `tsbench score path` | transcripts, task set | `scores.csv`, `rates.csv`; with `path`: `<task>-k<i>.path.json` and `paths.csv` in `--out` |
-| stats | `tsbench.stats` | `tsbench metrics`, `tsbench stats hypotheses`, `tsbench stats power` | score tables | `metrics/*.csv`; `hypotheses.json` and `power.csv` (in the current directory unless `--out` names a file) |
+| stats | `tsbench.stats` | `tsbench metrics`, `tsbench stats families` (Study 2), `tsbench stats hypotheses` (Study 1 only; refuses task set v3), `tsbench stats power` | score tables | `metrics/*.csv`; `families.json` and `families.csv` in `--out`; `hypotheses.json` and `power.csv` (in the current directory unless `--out` names a file) |
 | figures | `tsbench.figures` | `tsbench figures` | score tables, transcripts | figure files with `.source.csv` and `.json` provenance |
 | report | `tsbench.report` | `tsbench report …`, `tsbench explain` | score tables, transcripts, plans | self-contained HTML pages |
 | analyze | `tsbench.analyze` | `tsbench analyze snippets` | transcripts | `<run id>/step-NN.sh`, one file per heredoc, `index.csv` and `README.md` in `--out` |
@@ -20,6 +20,7 @@ it; the layer rule is enforced by `tests/test_layers.py`:
 | analyze | `tsbench.analyze` | `tsbench analyze errors` | transcripts, `scores.csv` | `runs.csv`, `steps.csv`, `exceptions.csv`, `by_group.csv` and `README.md` in `--out` |
 | analyze | `tsbench.analyze` | `tsbench analyze provenance` | transcripts, task set, `scores.csv` | `numbers.csv`, `runs.csv`, `by_group.csv` and `README.md` in `--out` |
 | analyze | `tsbench.analyze` | `tsbench analyze effort` | transcripts, sidecars, `scores.csv`, `metrics/consistency.csv` | `runs.csv`, `by_group.csv`, `timeouts.csv`, `tasks.csv` and `README.md` in `--out` |
+| analyze | `tsbench.analyze` | `tsbench analyze tool-use` | transcripts, workdir archives, `scores.csv` (one or more run folders) | `tool_use.csv`, `imports.csv`, `images.csv`, `images/<run set>/<run id>/`, `README.md` in `--out` |
 | release | `tsbench.release` | `tsbench release gate` | the git tree | pass / fail |
 | publish | `tools/build_results.py` | `uv run python tools/build_results.py --repo REPO --plan NAME --rules FILE --doi DOI [--source DIR]` | the scored verified copy of a finished plan, a file of path replacements outside the repository | `results/`: the run folder with machine paths replaced, `REDACTIONS.csv`, `images/`, `code-snippets/`, `analysis/`, `SHA256SUMS`; fails when the rescored copy differs or the text gate finds a hit |
 
@@ -87,9 +88,12 @@ counts as matching, and the page says how many went through the replacement.
 
 `tsbench report full` and `tsbench report dashboard` read the pilot split unless `--split confirmatory` is given. A
 confirmatory run set is refused without `--i-have-preregistered <DOI>`, and a run set that records another split than
-the one asked for is refused too (exit status 2). A confirmatory page names the split and the DOI in its header and
-shows the preregistered tests of each run set that holds `hypotheses.json` (`tsbench stats hypotheses`): the primary
-family with its Holm p values, the H1 tests and the McNemar tests, without a multiplicity correction.
+the one asked for is refused too (exit status 2). A confirmatory page names the split and the DOI in its header.
+Both pages show the Study 2 analysis of each run set, or folder of run sets, that holds `families.json` (`tsbench stats
+families`, docs/methods.md section 1.2): the primary family H1 -> H2 -> H3a-c with its Holm p values and status, the
+sensitivity, secondary and exploratory parts and the descriptive tables. They read it for every split; a block of pilot
+data carries the file's label. Only a confirmatory page without any `families.json` falls back to the Study 1 tests in
+`hypotheses.json` (`tsbench stats hypotheses`); a run set of task set v3 never shows that file.
 
 The dashboard and the full report read `scores.csv` as written. When a run set holds transcripts that have no row in it
 (runs that landed after `tsbench score`) or whose transcript was overwritten since (its hash differs from the

@@ -21,6 +21,7 @@ import pytest
 from tsbench.core import intervals
 from tsbench.report import dashboard, facts, full, literature, science
 from tsbench.report.base import as_run_sets
+from tsbench.run import runner
 from tsbench.score.run_sets import run_sets_in
 from tsbench.score.taxonomy import failure_category
 from tsbench.tasks import load
@@ -761,7 +762,7 @@ def test_the_model_with_the_most_runs_is_chosen_and_the_header_reads_its_manifes
     rows = _scores(runs, h["model"])
     planned = sum(len(rs["tasks"]) for rs in demo_runs.run_sets() if rs["model"] == h["model"])
     assert h["n_runs"] == len(rows) == planned and h["k"] == max(int(r["k_index"]) for r in rows)
-    assert h["endpoint"] == "Anthropic API" and h["oracle"] == "tanabesugano 2.0.0"
+    assert h["endpoint"] == "Anthropic API" and h["oracle"] == f"tanabesugano {runner.REQUIRED_TANABESUGANO}"
     mans = {}
     for s in sets:
         m = json.loads((s.path / "MANIFEST.json").read_text(encoding="utf-8"))
@@ -851,7 +852,7 @@ def test_solution_paths_cover_the_b_runs_that_called_bash(demo):
     assert len(paths) == len(rows) >= 1
     assert sorted(p["task"] for p in paths) == sorted(r["task_id"] for r in rows)
     p = paths[0]
-    assert p["format"] == "tsbench.solution_path/1" and p["steps"] and "values" in p
+    assert p["format"] == "tsbench.solution_path/2" and p["steps"] and "values" in p
     assert not pathlib.Path(p["transcript"]).is_absolute() and p["transcript"].endswith(".jsonl")
     assert isinstance(p["correct"], bool) and p["k"] >= 1
     assert all("stdout" in s and "scripts" in s for s in p["steps"])

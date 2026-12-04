@@ -31,6 +31,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 from tsbench.core import intervals, resource
+from tsbench.core.util import is_probe_folder
 from tsbench.plan import DEFAULT_SYSTEM_PROMPT
 from tsbench.report import facts as facts_mod
 from tsbench.report import science
@@ -46,6 +47,11 @@ SMALL_CLASS = 5  # a class with fewer tasks than this is counted in the limits
 TRANSCRIPTS = "*/*/*/*.jsonl"
 TRANSCRIPT_NAME = re.compile(r"-k\d+\.jsonl$")  # a run's transcript, not an earlier attempt (`-k1.attempt1.jsonl`)
 SKIP_PARTS = {"views", "_sandbox_probe"}  # folders beside the transcripts that hold no transcript
+
+
+def _skipped(parts: Sequence[str]) -> bool:
+    """A path below a folder that holds no transcript (a set-aside probe folder `_sandbox_probe.<stamp>` included)."""
+    return any(x in SKIP_PARTS or is_probe_folder(x) for x in parts)
 
 _SCORED = ["model", "condition", "task_id", "k_index", "evaluable", "correct"]
 _COST = ["num_turns", "n_mcp_calls", "n_bash_calls", "output_tokens", "thinking_tokens", "duration_s",
@@ -405,7 +411,7 @@ def _glob(root: pathlib.Path, pattern: str, shown: str, recorded: dict | None = 
     hashes, how many of them match. With `name`, only the files whose name it finds are listed. A file of a published
     copy matches also when `redactions` logs its replacement: its hash is the published one and the original one is
     the hash the manifest records. The text says how many went that way."""
-    files = sorted(p for p in root.glob(pattern) if p.is_file() and not SKIP_PARTS & set(p.relative_to(root).parts)
+    files = sorted(p for p in root.glob(pattern) if p.is_file() and not _skipped(p.relative_to(root).parts)
                    and (name is None or name.search(p.name)))
     hashes = [(p.relative_to(root).as_posix(), facts_mod._sha256(p)) for p in files]
     entry = {"path": f"{shown}/{pattern}", "sha256": _digest(hashes) if hashes else None, "count": len(hashes),

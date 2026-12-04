@@ -4,31 +4,43 @@
         --effort medium --k 2 --budget-usd 10 --out runs [--dry-run] [--resume] [--limit N] \\
         [--gateway] [--i-have-preregistered DOI]
     tsbench run --plan plan.jsonl --out DIR [--dry-run] [--resume] [--gateway] [--budget-usd N]
-        [--i-have-preregistered DOI]
+        [--i-have-preregistered DOI --sealed-plan plan.sealed.json]
 
-Both forms execute a run plan (src/tsbench/plan). The flags form builds it in memory and writes `<out>/plan.jsonl`
-(pilot) or `<out>/plan.sealed.json` (confirmatory: header and counts only); `--plan` reads ONLY the plan for task,
-prompt, model, effort and condition.
+Both forms execute a run plan (src/tsbench/plan). The flags form builds it in memory and writes `<out>/plan.jsonl`;
+it is refused for the confirmatory split. `--plan` reads ONLY the plan for task, prompt, model, effort and condition.
+A confirmatory run needs `--plan` (the clear plan), `--i-have-preregistered` (the whole value a DOI) and
+`--sealed-plan`, the sealed header deposited with the preregistration: its `preregistration_doi` and `plan_id` must
+equal the DOI given and the plan_id of the clear plan's run records; it writes `<out>/plan.sealed.json` (header and
+counts only).
 
 Every run set stores its inputs next to its outputs (src/tsbench/run/inputs.py): `<out>/inputs/` (commands.sh, the plan
 copy or the sealed header, hashes.json), `<out>/run_set.json` and `<out>/README.md`.
 
-Isolation (every run): an empty temp cwd outside the repo; an isolated HOME and
+Isolation (every run): a working folder of its own with a private /tmp, archived and removed afterwards
+(tsbench.core.workdir); an isolated HOME and
 CLAUDE_CONFIG_DIR so the user's own plugins and skills cannot leak into the init event; an
 allow-listed environment (never `os.environ` as it is); a PATH without the repo or any virtualenv.
 
-Plan order: k outermost, then task (file order), then model, then condition, so that a run
-stopped by the budget leaves a balanced partial matrix.
+Plan order: k outermost, then task (file order), then model, then effort, and inside each such block the conditions
+in their seeded order. The budget guard decides only at a block boundary: before the first run of a block it reserves
+the block's estimated p90 cost (`block_reserve_usd`, from the costs booked in this run set and the earlier ones of
+`--cost-samples`, which a confirmatory run must give unless it runs through a gateway, which reserves nothing) and
+starts the block only when the spent total plus that reserve stays within `--budget-usd`; a started block is always
+finished. A budget stop therefore leaves whole blocks, every
+condition of a task x model x effort run or none. (The quota, API-error, disk and init stops can still end an
+invocation inside a block; `--resume` completes it.)
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import dataclasses
 import datetime as dt
 import fcntl
 import glob
 import importlib.metadata
+import io
 import json
 import os
 import pathlib
@@ -47,10 +59,12 @@ from tsbench import conditions as cond_mod
 from tsbench import plan as plan_mod
 from tsbench.conditions import b_stack
 from tsbench.conditions import sandbox as sandbox_mod
+from tsbench.core import pricing, versions
+from tsbench.core import workdir as workdir_mod
 from tsbench.core.api_errors import is_context_overflow
 from tsbench.core.util import claude_version, env_int, git_output, sha256_file, write_text_atomic
 from tsbench.run import inputs as inputs_mod
-from tsbench.run import sandbox_probe
+from tsbench.run import mcp_warm, sandbox_probe
 from tsbench.run.env import (  # noqa: F401  (re-exported for callers of the runner)
     FAKE_PASSTHROUGH,
     RUN_USER,
@@ -87,7 +101,10 @@ from tsbench.conditions.argv import (  # noqa: E402,F401  (re-exported for the r
 
 FAKE_ARGV = [sys.executable, "-m", "tsbench.run.fake_cli"]
 
-WALL_TIMEOUT_S = 900
+# the wall limit of one run comes from its plan record (`wall_timeout_s`, 1800 s for A, B and C); a record of a plan
+# built before the field existed ran at LEGACY_WALL_TIMEOUT_S and keeps it. The sandbox probe uses WALL_TIMEOUT_S.
+WALL_TIMEOUT_S = 1800
+LEGACY_WALL_TIMEOUT_S = 900
 # HTTP 429 (rate limit): wait and run the SAME run again. Seconds before retry 1..4; plus up to JITTER of the wait.
 # TSBENCH_429_MAX_RETRIES overrides the number of retries (0 = never retry).
 RETRY_429_BACKOFF_S = (60, 120, 240, 480)
@@ -97,19 +114,124 @@ RETRY_429_ENV = "TSBENCH_429_MAX_RETRIES"
 # row end in HTTP 429 after their retries. TSBENCH_429_STOP_AFTER overrides the number (0 = never stop on the count).
 STOP_429_AFTER = 3
 STOP_429_ENV = "TSBENCH_429_STOP_AFTER"
-# An expired token, an unserved model id or a 5xx outage ends every run in an API error (or, for a hung call, without a
-# result after WALL_TIMEOUT_S). The run set stops after this many such runs in a row; HTTP 429 has its own rule above.
+# An expired token, an unserved model id or a 5xx outage ends every run in an API error. The run set stops after this
+# many API errors in a row; a timeout neither counts nor resets the count, and HTTP 429 has its own rule above.
 # TSBENCH_API_ERROR_STOP_AFTER overrides the number (0 = never stop on the count).
 STOP_API_ERROR_AFTER = 3
 STOP_API_ERROR_ENV = "TSBENCH_API_ERROR_STOP_AFTER"
 EX_TEMPFAIL = 75  # exit code of an invocation that stopped because of the quota: wait for the reset, then --resume
+# An init mismatch (a wrong tool list, an MCP server that did not connect) is tried again on the same run, this many
+# attempts in all; claude sends no API request before its init event, so a retry costs nothing. When every attempt
+# fails, the whole invocation stops (not one cell), so that `--resume` continues in the seeded order of the plan.
+INIT_ATTEMPTS = 3
+MIN_FREE_GB = 2.0  # the runner neither starts nor starts a run with less free space on the run drive
+MIN_FREE_ENV = "TSBENCH_MIN_FREE_GB"
+# the manifest schema: 3 adds `archives`, `model_windows` and `outcomes_by_condition`, the sidecar `ended_utc`,
+# `api_models`, `effort_applied`, `effort_note`, `sampling` and `thinking_observed` (tsbench.run.verify tells an older
+# run set from a gap by it)
+MANIFEST_SCHEMA = 3
+SAMPLING_NOTE = ("temperature, top_p and the thinking budget are not in the stream events: the claude CLI sets them "
+                 "per model; a request capture shows them")
+GATEWAY_EFFORT_NOTE = ("--effort {sent} sent (requested {requested}); the stream events do not confirm that the "
+                       "model applied it, so effort_applied is null. Evidence that the gateway passes the effort on as "
+                       "reasoning_effort: DeepSeek V4.1 answered --effort medium with HTTP 400 \"DeepSeek V4.1 "
+                       "reasoning_effort must be low, high, xhigh, max, or an integer within [1, 100] in "
+                       "chat_template_kwargs\" (1 December 2026)")
+# a gateway run books no USD and scores.csv leaves its cost_usd empty: the console prints no figure either
+GATEWAY_COST_TEXT = "cost=n/a (gateway)"
+B_HOME_NAME = "home"  # condition B's HOME: <workdir>/home (see `execute`)
 RUN_LOCK_NAME = ".run.lock"  # in the run folder; held by the one invocation that writes there
 STDERR_TAIL_CHARS = 2000
 LAST_EVENT_WINDOW = 64 * 1024  # bytes: the first tail window `last_event` reads from the end of a transcript
-REQUIRED_TANABESUGANO = "2.0.0"
+REQUIRED_TANABESUGANO = "2.1.0"
 
 # what a gateway says when a cap is used up; a plain "rate limit reached" is an ordinary 429 that a retry can clear
 QUOTA_GONE_RE = re.compile(r"limit exhausted|\b(?:daily|monthly)\b[^.]*\blimit reached")
+
+
+def tree_status(repo: pathlib.Path | None = None) -> list[str] | None:
+    """The lines of `git status --porcelain` of the repo (untracked files included), [] for a clean tree, None when
+    git gives no answer."""
+    text = git_output(repo or REPO_ROOT, "status", "--porcelain")
+    return None if text is None else [ln for ln in text.splitlines() if ln.strip()]
+
+
+def dirty_tree_problem(status: list[str] | None) -> str | None:
+    """Why a confirmatory run may not start from this tree; None for a clean one."""
+    if status is None:
+        return "git gives no answer about the working tree"
+    if status:
+        return f"git status --porcelain lists {len(status)} path(s): {', '.join(status[:5])}" + (
+            ", ..." if len(status) > 5 else "")
+    return None
+
+
+def free_bytes(path) -> int:
+    """Free bytes on the file system of `path` (its nearest existing parent)."""
+    p = pathlib.Path(path).absolute()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return shutil.disk_usage(p).free
+
+
+def min_free_bytes(parent_env=None) -> int:
+    env = os.environ if parent_env is None else parent_env
+    try:
+        gb = float(env.get(MIN_FREE_ENV, MIN_FREE_GB))
+    except ValueError:
+        gb = MIN_FREE_GB
+    return int(gb * 1e9)
+
+
+def low_disk(paths) -> str | None:
+    """Why there is too little free space on one of `paths` (the --out folder, the run base), or None."""
+    need = min_free_bytes()
+    for p in paths:
+        free = free_bytes(p)
+        if free < need:
+            return f"{p} has {free / 1e9:.2f} GB free, less than {need / 1e9:.2f} GB ({MIN_FREE_ENV})"
+    return None
+
+
+def api_models_of(events) -> list[str]:
+    """The model ids the API reported on the assistant messages, in order of first use."""
+    seen: list[str] = []
+    for ev in events or []:
+        msg = ev.get("message") if isinstance(ev, dict) and ev.get("type") == "assistant" else None
+        model = msg.get("model") if isinstance(msg, dict) else None
+        if isinstance(model, str) and model and model != "<synthetic>" and model not in seen:
+            seen.append(model)
+    return seen
+
+
+def thinking_observed(events) -> bool:
+    """Whether the run shows thinking: a thinking block or a `thinking_tokens` event."""
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "system" and ev.get("subtype") == "thinking_tokens":
+            return True
+        msg = ev.get("message") if ev.get("type") == "assistant" else None
+        if isinstance(msg, dict) and any(isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking")
+                                         for b in msg.get("content") or []):
+            return True
+    return False
+
+
+def effort_fields(effort: str, gateway: bool, sent: str | None = None) -> dict:
+    """`effort_applied` and `effort_note` of a sidecar. `effort` is the requested level, `sent` the level the run sent
+    (`plan.effort_used_of`; default `effort`). The claude CLI applies --effort to the Claude models; for a gateway
+    model the stream does not confirm it (null), and the note cites the evidence that the gateway passes it on."""
+    sent = sent or effort
+    if gateway:
+        return {"effort_applied": None, "effort_note": GATEWAY_EFFORT_NOTE.format(sent=sent, requested=effort)}
+    return {"effort_applied": sent, "effort_note": "--effort of the claude CLI (Claude model)"}
+
+
+def wall_timeout_of(record: dict) -> int:
+    """The wall limit of a plan record in seconds: its `wall_timeout_s`, or LEGACY_WALL_TIMEOUT_S for a record of an
+    older plan without the field (never the current limit)."""
+    return int(record.get("wall_timeout_s", LEGACY_WALL_TIMEOUT_S))
 
 
 def utcnow() -> str:
@@ -150,10 +272,19 @@ def last_event(path: pathlib.Path) -> dict | None:
     return ev if isinstance(ev, dict) else None
 
 
-def timed_out_cost(path: pathlib.Path) -> float | None:
-    """The cost the runner booked for a run that hit the wall limit (`WALL_TIMEOUT_S`), read from its sidecar; None when
-    the sidecar is missing, unreadable, older than the transcript (it belongs to an earlier attempt) or does not say
-    `timed_out`. Such a run has no result event, but it is an outcome, not an interrupted run."""
+def estimated_cost(transcript: pathlib.Path) -> float:
+    """The estimate (USD) of a transcript without a result event from its usage events and the pinned price table
+    (`tsbench.core.pricing`), priced at the model of its folder `<model>/<cond>/<effort>/`; 0 when there is none."""
+    est = pricing.estimate_cost_of_transcript(transcript, pathlib.Path(transcript).parent.parent.parent.name)
+    return float(est["usd"]) if est else 0.0
+
+
+def timed_out_cost(path: pathlib.Path, estimate: bool = True) -> float | None:
+    """The cost of a run that hit the wall limit (`wall_timeout_s`): what its sidecar booked, or, when the sidecar
+    booked nothing (a timeout of a run set without a per-call cap, before estimates existed), the estimate of its
+    transcript (`estimated_cost`; not with `estimate=False`, a gateway run). None when the sidecar is missing,
+    unreadable, older than the transcript (it belongs to an earlier attempt) or does not say `timed_out`. Such a run
+    has no result event, but it is an outcome, not an interrupted run."""
     sidecar = meta_path(path)
     try:
         if sidecar.stat().st_mtime < pathlib.Path(path).stat().st_mtime:
@@ -164,21 +295,24 @@ def timed_out_cost(path: pathlib.Path) -> float | None:
     if not isinstance(rec, dict) or rec.get("timed_out") is not True:
         return None
     try:
-        return float(rec.get("cost_usd") or 0.0)
+        booked = float(rec.get("cost_usd") or 0.0)
     except (TypeError, ValueError):
-        return 0.0
+        booked = 0.0
+    if booked > 0 or rec.get("cost_estimated") or not estimate:
+        return booked
+    return estimated_cost(path)
 
 
-def transcript_status(path: pathlib.Path) -> tuple[bool, float]:
+def transcript_status(path: pathlib.Path, estimate: bool = True) -> tuple[bool, float]:
     """(done, cost). Done = the last event is a result, unless it is a zero-cost error or an API error (any cost); or
-    the sidecar says the run hit the wall limit (a deliberate harness limit, so --resume does not sample it again).
-    A run killed or crashed before its sidecar was written is not done."""
+    the sidecar says the run hit the wall limit (a deliberate harness limit, so --resume does not sample it again; its
+    cost is `timed_out_cost`). A run killed or crashed before its sidecar was written is not done."""
     try:
         ev = last_event(path)
     except OSError:
         return False, 0.0
     if ev is None or ev.get("type") != "result":
-        timed_out = timed_out_cost(path)
+        timed_out = timed_out_cost(path, estimate)
         return (False, 0.0) if timed_out is None else (True, timed_out)
     cost = float(ev.get("total_cost_usd") or 0.0)
     if is_context_overflow(ev) and not is_api_error(ev):  # a wrong answer, also when the gateway reports no cost
@@ -285,7 +419,7 @@ def compute_flags(cond: str, events: list[dict], result: dict | None) -> tuple[l
             flags.append("b_no_tool_use")
             if not tool_uses and not denials:
                 details["tool_use_count"] = 0
-    if cond == "C":
+    if cond_mod.get(cond).uses_mcp:  # C and the exploratory C_named
         mcp_ids = {b.get("id") for b in tool_uses
                    if str(b.get("name", "")).startswith(cond_mod.MCP_TOOL_PREFIX)}
         if not mcp_ids:
@@ -325,7 +459,8 @@ class Session:
                  claude_argv: list[str], real_claude: str | None, claude_version: str,
                  real_claude_version: str | None, repo: pathlib.Path, b_stack_info: dict | None = None,
                  real_home: str | None = None, settings_sha256: str | None = None,
-                 runtime_dirs: list[str] | None = None, b_venv: str | None = None):
+                 runtime_dirs: list[str] | None = None, b_venv: str | None = None,
+                 bwrap: str | None = None, settings_text: str | None = None):
         self.b_stack = b_stack_info  # {path, bin, python, packages, digest} of the venv condition B runs in; None: no B
         self.dry_run, self.gateway, self.home, self.cfg_dir, self.env = dry_run, gateway, home, cfg_dir, env
         self.claude_argv, self.real_claude = claude_argv, real_claude
@@ -337,6 +472,30 @@ class Session:
         self.settings_path = pathlib.Path(cfg_dir) / "sandbox-settings.json"
         self.ts_json_path = pathlib.Path(cfg_dir) / "ts.json"
         self.settings_sha256 = settings_sha256
+        # the bubblewrap that gives every run its private /tmp (tsbench.core.workdir); None: no private /tmp (a dry run
+        # on a host without working user namespaces)
+        self.bwrap = bwrap
+        self.settings_text = settings_text  # the session settings with the run folder as a placeholder
+
+    def run_files(self, workdir: pathlib.Path, out: pathlib.Path | str | None = None) -> dict:
+        """The files of one run, written into its own folder below the session's config folder: the sandbox settings
+        with the run folder, the run set's --out folder `out` and the session's claude config folder filled in, and
+        the MCP config whose stderr wrapper writes `<workdir>/mcp-stderr.log`.
+        Returns {dir, settings_path, settings_sha256, ts_json_path}."""
+        d = pathlib.Path(self.cfg_dir) / f"run-{pathlib.Path(workdir).name}"
+        d.mkdir(parents=True, exist_ok=True)
+        text = sandbox_mod.run_settings_text(self.settings_text or self.settings_path.read_text(encoding="utf-8"),
+                                             workdir, out=out, config_dir=pathlib.Path(self.home) / ".claude")
+        settings_path = d / "sandbox-settings.json"
+        settings_path.write_text(text, encoding="utf-8")
+        ts = json.loads(self.ts_json_path.read_text(encoding="utf-8"))
+        for srv in ts.get("mcpServers", {}).values():
+            srv["args"] = [str(pathlib.Path(workdir) / workdir_mod.MCP_STDERR_NAME) if a == os.devnull else a
+                           for a in srv.get("args", [])]
+        ts_path = d / "ts.json"
+        ts_path.write_text(json.dumps(ts, indent=2) + "\n", encoding="utf-8")
+        return {"dir": d, "settings_path": settings_path, "settings_sha256": plan_mod.sha256_text(text),
+                "ts_json_path": ts_path}
 
     @classmethod
     def create(cls, *, dry_run: bool, gateway: bool, parent_env=None, repo: pathlib.Path = REPO_ROOT,
@@ -374,10 +533,9 @@ class Session:
             miss = missing_env(parent_env, gateway)
             if miss:
                 raise Abort("required environment variable not set: " + ", ".join(miss))
-        real = shutil.which("claude", path=parent_env.get("PATH"))
-        real = os.path.abspath(real) if real else None
+        real = versions.claude_binary(parent_env)  # $TSBENCH_CLAUDE (a frozen copy), else claude on the PATH
         if not dry_run and not real:
-            raise Abort("`claude` not found on PATH")
+            raise Abort(f"`claude` not found on PATH (or ${versions.CLAUDE_ENV} is not an executable file)")
         runtime = claude_runtime_dirs(real, parent_env.get("PATH", ""))
         offenders = path_offenders(child_path(runtime))
         if offenders:
@@ -389,8 +547,22 @@ class Session:
         if pathlib.Path(tmp_root).resolve().is_relative_to(pathlib.Path(real_home).resolve()):
             raise Abort(f"TMPDIR {tmp_root} lies inside the home directory, which the sandbox denies; point TMPDIR "
                         "elsewhere")
-        home = tempfile.mkdtemp(prefix="tsbench-home-")
-        cfg_dir = tempfile.mkdtemp(prefix="tsbench-cfg-")
+        base = workdir_mod.base_dir()
+        for what, inside in (("the repo", repo), ("the home directory", pathlib.Path(real_home).resolve())):
+            if base.resolve().is_relative_to(inside):
+                raise Abort(f"the run base {base} (${workdir_mod.BASE_ENV}) lies inside {what}; point it elsewhere")
+        bwrap = workdir_mod.bwrap_path() if workdir_mod.use_private_tmp(dry_run) else None
+        if not dry_run and not (bwrap and workdir_mod.bwrap_usable(bwrap)):
+            raise Abort("bubblewrap (bwrap) is missing or cannot create a user namespace: every run needs its private "
+                        "/tmp (tsbench.core.workdir)")
+        if bwrap and base.resolve().is_relative_to(pathlib.Path(workdir_mod.HOST_TMP).resolve()):
+            raise Abort(f"the run base {base} (${workdir_mod.BASE_ENV}) lies inside /tmp, which every run sees "
+                        "replaced by its private /tmp; point it elsewhere")
+        sessions = workdir_mod.sessions_root()
+        sessions.mkdir(parents=True, exist_ok=True)
+        sessions.chmod(0o700)
+        home = tempfile.mkdtemp(prefix="tsbench-home-", dir=sessions)
+        cfg_dir = tempfile.mkdtemp(prefix="tsbench-cfg-", dir=sessions)
         try:
             (pathlib.Path(home) / ".claude").mkdir(parents=True, exist_ok=True)
             cmd = find_mcp_command(repo)
@@ -399,10 +571,17 @@ class Session:
                     raise Abort("tanabesugano-mcp not found in <repo>/.venv/bin or next to the Python interpreter")
                 cmd = str(repo / ".venv" / "bin" / "tanabesugano-mcp")
             mpl_dir = mpl_cache_dir(parent_env, repo)
+            if bwrap:  # what the claude process must read cannot lie below the /tmp its private one replaces
+                hidden = workdir_mod.hidden_by_private_tmp({"claude": real, "the MCP server": cmd, "venv-B": venv,
+                                                            "the matplotlib cache": mpl_dir})
+                if hidden:
+                    raise Abort("below /tmp, which every run sees replaced by its private /tmp: " + "; ".join(hidden)
+                                + "; move it elsewhere")
             if not dry_run:
                 warm_mpl_cache(mpl_dir, pathlib.Path(cmd).parent / "python")
                 if b_info:  # B's matplotlib is another install: its font cache is warmed too
                     warm_mpl_cache(mpl_dir, pathlib.Path(b_info["bin"]) / "python")
+            # TMPDIR here is a placeholder: `execute` sets TMPDIR, TEMP, TMP and CLAUDE_CODE_TMPDIR to the run's tmp/
             env = build_child_env(parent_env, home=home, config_dir=str(pathlib.Path(home) / ".claude"),
                                   tmpdir=tmp_root, repo=repo, dry_run=dry_run, gateway=gateway,
                                   mpl_config_dir=None if dry_run else mpl_dir, runtime_dirs=runtime)
@@ -418,6 +597,12 @@ class Session:
             real_version = None
             if real:
                 real_version = claude_version(real, env=env, cwd=home)
+            if not dry_run:  # the claude CLI is frozen: a real call only with the recorded version and binary
+                drift = versions.claude_drift(real_version, real, versions.load_expected())
+                if drift:
+                    raise Abort("the claude CLI is not the frozen one of tools/expected-versions.txt: "
+                                + "; ".join(drift) + f". Point ${versions.CLAUDE_ENV} at the recorded binary, or "
+                                "refresh the lock in its own commit after testing the new version")
             if dry_run:
                 argv, version = list(FAKE_ARGV), "fake-0"
             else:
@@ -429,7 +614,7 @@ class Session:
         return cls(dry_run=dry_run, gateway=gateway, home=home, cfg_dir=cfg_dir, env=env, claude_argv=argv,
                    real_claude=real, claude_version=version, real_claude_version=real_version, repo=repo,
                    b_stack_info=b_info, real_home=real_home, settings_sha256=settings_sha, runtime_dirs=runtime,
-                   b_venv=str(venv) if venv else None)
+                   b_venv=str(venv) if venv else None, bwrap=bwrap, settings_text=settings)
 
     def child_env(self, cond_key: str | None = None) -> dict[str, str]:
         """The child environment. Condition B (only) gets the B venv's bin dir first on PATH; everything else gets
@@ -454,6 +639,8 @@ class Session:
             entries.append((sys.executable, "<PYTHON>"))
         for base in b_stack.base_dirs(pathlib.Path(self.b_venv)) if self.b_venv else []:
             entries.append((base, "<B_BASE_PYTHON>"))
+        entries.append((workdir_mod.runs_root(), "<RUNS>"))
+        entries.append((workdir_mod.sessions_root(), "<SESSIONS>"))
         entries.append((tempfile.gettempdir(), "<TMP>"))
         entries.append((self.real_home, "<HOME>"))
         return placeholder_pairs(entries)
@@ -485,12 +672,43 @@ class Outcome:
     init_seen: bool = False  # claude emits init before its first API request
     spawn_failed: bool = False  # the process could not be started (a missing binary): no API request was sent
     artifacts: list = dataclasses.field(default_factory=list)  # [{name, sha256}] of the images harvested from the cwd
+    # the archive of the run's working folder: {path, sha256, bytes, files, skipped, removed, private_tmp}; None only
+    # when the archive could not be written (`workdir_error` says why)
+    workdir: dict | None = None
+    workdir_error: str | None = None
+
+    @property
+    def kind(self) -> str:
+        """The named outcome of the run (H-0c): `result`, `api_error`, `timeout`, `init_abort`, `spawn_failed` or
+        `no_result` (the process ended without a result event, not by the wall limit and not by the init check)."""
+        return outcome_of(self)
 
     @property
     def cost_usd(self) -> float | None:
         if self.result is None:
             return None
         return float(self.result.get("total_cost_usd") or 0.0)
+
+
+# `not_run`: a plan entry that did not start (the rest of an invocation stopped by a run that failed its init check
+# INIT_ATTEMPTS times, a failed or not evaluable sandbox probe, a budget, quota, API-error or disk stop); it has a
+# sidecar with `not_run_reason` and no transcript
+OUTCOMES = ("result", "api_error", "timeout", "init_abort", "spawn_failed", "no_result", "not_run")
+
+
+def outcome_of(outcome: Outcome) -> str:
+    """See `Outcome.kind`. A result event decides first (an HTTP 429 or another API error is `api_error`), so a run
+    whose wall timer fired after its result is still `result`."""
+    if outcome.spawn_failed:
+        return "spawn_failed"
+    if outcome.init_aborted:
+        return "init_abort"
+    if outcome.result is not None:
+        return "api_error" if is_api_error(outcome.result) else "result"
+    return "timeout" if outcome.timed_out else "no_result"
+
+
+TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # blocked while the claude child is spawned
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -513,13 +731,49 @@ def _redact_keys(text: str, env: dict[str, str]) -> str:
     return text
 
 
+def _finish_workdir(cwd: str, transcript: pathlib.Path, private_tmp: bool) -> tuple[dict | None, str | None]:
+    """Archive the run's working folder next to the transcript, then remove it. Never raises: a run is not lost to its
+    archive."""
+    info, error = None, None
+    try:
+        info = workdir_mod.archive_workdir(pathlib.Path(cwd), workdir_mod.archive_path_of(transcript))
+    except Exception as e:  # noqa: BLE001 - never lose a run to the archive
+        error = f"{type(e).__name__}: {e}"
+    shutil.rmtree(cwd, ignore_errors=True)
+    if info is not None:
+        info.update(removed=not os.path.exists(cwd), private_tmp=private_tmp)
+    return info, error
+
+
 def execute(argv: list[str], prompt: str, env: dict[str, str], transcript: pathlib.Path,
             cond: cond_mod.Condition, model: str, *, timeout_s: float,
-            disallowed: list[str] | tuple[str, ...] = ()) -> Outcome:
-    """Run one call in a fresh empty temp cwd; stream stdout raw into `transcript`."""
+            disallowed: list[str] | tuple[str, ...] = (), workdir: pathlib.Path | None = None,
+            bwrap: str | None = None) -> Outcome:
+    """Run one call in a working folder (`tsbench.core.workdir`) and stream stdout raw into `transcript`.
+
+    `workdir`: the run's folder, made empty again if a previous attempt left it (the per-run sandbox settings and MCP
+    config name it); None: a fresh one. TMPDIR, TEMP, TMP and CLAUDE_CODE_TMPDIR point at its `tmp/`; condition B's
+    HOME is its `home/` (A and C keep the session's HOME); with `bwrap` the command runs under it with that `tmp/` as
+    `/tmp`. Afterwards the folder is archived (`<stem>.workdir.tar.gz`) and
+    removed, whatever the outcome."""
     transcript = pathlib.Path(transcript)
     transcript.parent.mkdir(parents=True, exist_ok=True)
-    cwd = tempfile.mkdtemp(prefix="tsbench-run-")
+    if workdir is None:
+        cwd = str(workdir_mod.new_workdir())
+    else:
+        cwd = str(workdir)
+        shutil.rmtree(cwd, ignore_errors=True)
+        (pathlib.Path(cwd) / "tmp").mkdir(parents=True)
+        pathlib.Path(cwd).chmod(0o700)
+    env = {**env, **workdir_mod.tmp_env(pathlib.Path(cwd))}
+    if cond.uses_settings:  # condition B: its own HOME inside the run's folder, writable, kept for the whole run and
+        # archived with it (the session's HOME lies below the sessions root, which B's sandbox denies)
+        home = pathlib.Path(cwd) / B_HOME_NAME
+        home.mkdir(mode=0o700, exist_ok=True)
+        env["HOME"] = str(home)
+    argv = list(argv)
+    if bwrap:
+        argv = workdir_mod.private_tmp_prefix(pathlib.Path(cwd), bwrap) + argv
     stderr_f = tempfile.TemporaryFile()
     events: list = []
     init = None
@@ -528,15 +782,23 @@ def execute(argv: list[str], prompt: str, env: dict[str, str], transcript: pathl
     state = {"timed_out": False}
     init_aborted = False
     t0 = time.monotonic()
+    # A termination signal that lands between the fork and the try/finally below (inside Popen, after the child
+    # exists; or while the Timer is set up) would raise KeyboardInterrupt before anything can kill the child, which
+    # runs in its own session and so would be orphaned. The signals stay blocked until the try is entered; a signal
+    # that arrived meanwhile is delivered there, and the finally kills the group.
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, TERMINATION_SIGNALS)
     try:
+        # A signal mask survives fork and exec: the child gets the old mask back before it execs claude.
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_f, cwd=cwd, env=env,
-                                start_new_session=True)
+                                start_new_session=True,
+                                preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, old_mask))
     except OSError as e:  # a missing or not executable binary: the run has no result, the invocation goes on
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
         stderr_f.close()
-        shutil.rmtree(cwd, ignore_errors=True)
+        info, error = _finish_workdir(cwd, transcript, bool(bwrap))
         return Outcome(events=[], init=None, mismatches=[], result=None, exit_code=None,
                        wall_s=time.monotonic() - t0, stderr_tail=f"could not start {argv[0]}: {e}", timed_out=False,
-                       init_aborted=False, spawn_failed=True)
+                       init_aborted=False, spawn_failed=True, workdir=info, workdir_error=error)
 
     def on_timeout() -> None:
         state["timed_out"] = True
@@ -546,6 +808,7 @@ def execute(argv: list[str], prompt: str, env: dict[str, str], transcript: pathl
     timer.daemon = True
     timer.start()
     try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)  # a pending signal is raised here, inside the try
         try:
             proc.stdin.write(prompt.encode("utf-8"))
             proc.stdin.close()
@@ -597,13 +860,14 @@ def execute(argv: list[str], prompt: str, env: dict[str, str], transcript: pathl
             artifacts = harvest_artifacts(cwd, artifacts_dir_of(transcript))  # before the cwd is removed
         except Exception:  # noqa: BLE001 - never lose a run to the harvest
             artifacts = []
-        shutil.rmtree(cwd, ignore_errors=True)
+        info, error = _finish_workdir(cwd, transcript, bool(bwrap))
     wall = time.monotonic() - t0
     result = events[-1] if events and isinstance(events[-1], dict) and events[-1].get("type") == "result" else None
     return Outcome(events=events, init=init if isinstance(init, dict) else None, mismatches=mismatches,
                    result=result, exit_code=proc.returncode, wall_s=wall, stderr_tail=tail,
                    timed_out=state["timed_out"], init_aborted=init_aborted,
-                   init_seen=isinstance(init, dict) and init.get("subtype") == "init", artifacts=artifacts)
+                   init_seen=isinstance(init, dict) and init.get("subtype") == "init", artifacts=artifacts,
+                   workdir=info, workdir_error=error)
 
 
 # ------------------------------------------------------------------ HTTP 429: wait and run the same run again
@@ -641,16 +905,37 @@ def attempt_path(transcript: pathlib.Path, n: int) -> pathlib.Path:
 
 
 def next_attempt_path(transcript: pathlib.Path) -> tuple[int, pathlib.Path]:
-    """(N, path) of the first `<stem>.attempt<N>.jsonl` next to the transcript that does not exist yet."""
+    """(N, path) of the first `<stem>.attempt<N>.jsonl` next to the transcript that does not exist yet and has no
+    sidecar `<stem>.attempt<N>.meta.json` either (an attempt that never started claude keeps only its sidecar)."""
     n = 1
-    while attempt_path(transcript, n).exists():
+    while attempt_path(transcript, n).exists() or meta_path(attempt_path(transcript, n)).exists():
         n += 1
     return n, attempt_path(transcript, n)
 
 
+def keep_init_attempt(transcript: pathlib.Path, record: dict) -> str:
+    """An attempt that failed its init check and is tried again: its transcript, images and working-folder archive are
+    set aside as `<stem>.attempt<N>.*` (`set_attempt_aside`) and `record` is written as its sidecar
+    `<stem>.attempt<N>.meta.json`, with the archive's new name; without a transcript (claude was not started) only the
+    sidecar is written. Returns the attempt's transcript name."""
+    transcript = pathlib.Path(transcript)
+    if transcript.exists():
+        kept = attempt_path(transcript, set_attempt_aside(transcript))
+    else:
+        kept = next_attempt_path(transcript)[1]
+    stem = kept.name[: -len(".jsonl")]
+    archive = dict(record.get("workdir_archive") or {})
+    if archive.get("path"):
+        archive["path"] = stem + workdir_mod.ARCHIVE_SUFFIX
+        record = {**record, "workdir_archive": archive}
+    write_json_atomic(kept.with_name(stem + ".meta.json"), record)
+    return kept.name
+
+
 def set_attempt_aside(transcript: pathlib.Path) -> int:
     """Keep an attempt that is not the final one: its transcript becomes `<stem>.attempt<N>.jsonl`, its images folder
-    `<stem>.attempt<N>.artifacts/` and its sidecar `<stem>.attempt<N>.meta.json` (those two only if they exist), so
+    `<stem>.attempt<N>.artifacts/`, its working-folder archive `<stem>.attempt<N>.workdir.tar.gz` and its sidecar
+    `<stem>.attempt<N>.meta.json` (those three only if they exist), so
     that the next attempt starts clean and the report does not show an old image as the image of the final run.
     Returns N."""
     transcript = pathlib.Path(transcript)
@@ -658,6 +943,7 @@ def set_attempt_aside(transcript: pathlib.Path) -> int:
     stem = kept.name[: -len(".jsonl")]
     transcript.replace(kept)
     for old, new in ((artifacts_dir_of(transcript), kept.with_name(stem + ".artifacts")),
+                     (workdir_mod.archive_path_of(transcript), kept.with_name(stem + workdir_mod.ARCHIVE_SUFFIX)),
                      (meta_path(transcript), kept.with_name(stem + ".meta.json"))):
         if old.exists():
             old.replace(new)
@@ -704,12 +990,14 @@ def is_stale_aborted_sidecar(transcript: pathlib.Path) -> bool:
     return any(p.read_bytes() == text for p in transcript.parent.glob(f"{glob.escape(stem)}.attempt*.meta.json"))
 
 
-def unfinished_cost(attempt: pathlib.Path) -> float:
+def unfinished_cost(attempt: pathlib.Path, estimate: bool = True) -> float:
     """The money an attempt that is not a finished run spent: the reported cost of a paid API error other than HTTP
-    429, or, for an attempt without a result event, the charge the runner booked for it (the per-call cap, also for an
-    attempt that aborted its cell on the init event), read from the sidecar that belongs to it. 0 for an HTTP 429
-    (its price, if any, is an estimate), a zero-cost error, a missing transcript, a missing sidecar, or a sidecar
-    that only repeats an aborted attempt's copy (`is_stale_aborted_sidecar`, its charge counts with that copy)."""
+    429, or, for an attempt without a result event, the charge the runner booked for it (an estimate, or the per-call
+    cap), read from the sidecar that belongs to it; without such a charge (no sidecar, as for an attempt cut by a
+    restart, or a sidecar that booked 0) the estimate of its transcript (`estimated_cost`; not with
+    `estimate=False`, a gateway run). 0 for an HTTP 429 (its price, if any, is an estimate), a zero-cost error, a
+    missing transcript, or a sidecar that only repeats an aborted attempt's copy (`is_stale_aborted_sidecar`, its
+    charge counts with that copy)."""
     try:
         ev = last_event(attempt)
     except OSError:
@@ -720,14 +1008,20 @@ def unfinished_cost(attempt: pathlib.Path) -> float:
         return float(ev.get("total_cost_usd") or 0.0)
     if is_stale_aborted_sidecar(attempt):
         return 0.0
+    booked = 0.0
     try:
         rec = json.loads(meta_path(attempt).read_text(encoding="utf-8"))
-        return float(rec.get("cost_usd") or 0.0) if isinstance(rec, dict) else 0.0
+        booked = float(rec.get("cost_usd") or 0.0) if isinstance(rec, dict) else 0.0
+        if isinstance(rec, dict) and rec.get("cost_estimated"):
+            return booked
     except (OSError, ValueError, TypeError):
-        return 0.0
+        booked = 0.0
+    if booked > 0 or not estimate:
+        return booked
+    return estimated_cost(attempt)
 
 
-def paid_attempts_cost(transcript: pathlib.Path) -> float:
+def paid_attempts_cost(transcript: pathlib.Path, estimate: bool = True) -> float:
     """The money of the attempts of this run that an earlier --resume or an HTTP 429 retry set aside
     (`<stem>.attemptN.jsonl`, see `unfinished_cost`), which the transcript at the normal path does not show."""
     transcript = pathlib.Path(transcript)
@@ -735,11 +1029,64 @@ def paid_attempts_cost(transcript: pathlib.Path) -> float:
     total = 0.0
     for attempt in sorted(transcript.parent.glob(f"{glob.escape(stem)}.attempt*.jsonl")):
         if re.fullmatch(r"\d+", attempt.name[len(stem) + len(".attempt"): -len(".jsonl")]):
-            total += unfinished_cost(attempt)
+            total += unfinished_cost(attempt, estimate)
     return total
 
 
-def execute_with_retries(argv, prompt, env, transcript, cond, model, *, timeout_s, disallowed=(), parent_env=None):
+_ATTEMPT_FILE = re.compile(r"^(?P<stem>.+)\.attempt(?P<n>\d+)\.(?:jsonl|meta\.json)$")
+
+
+def attempt_kind(attempt: pathlib.Path) -> str:
+    """Why an attempt `<stem>.attempt<N>.jsonl` was set aside and the run executed again: `init_retry` (its sidecar
+    says init_abort), `rate_limited`, `api_error` or `error_zero_cost` (its result event), `no_result`, `spawn_failed`
+    or `timeout` (its sidecar, no result event), `crash` (no result event and no sidecar: the invocation was killed or
+    died while the run was going), else `other`."""
+    attempt = pathlib.Path(attempt)
+    try:
+        meta = json.loads(meta_path(attempt).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = None
+    outcome = meta.get("outcome") if isinstance(meta, dict) else None
+    if outcome == "init_abort":
+        return "init_retry"
+    try:
+        ev = last_event(attempt) if attempt.exists() else None
+    except OSError:
+        ev = None
+    if ev is not None and ev.get("type") == "result":
+        if ev.get("is_error") and is_rate_limited(ev):
+            return "rate_limited"
+        if is_api_error(ev):
+            return "api_error"
+        return "error_zero_cost" if ev.get("is_error") else "other"
+    if outcome in ("no_result", "spawn_failed", "timeout"):
+        return outcome
+    return "crash" if meta is None else "other"
+
+
+def rerun_counts(out: pathlib.Path, plan_runs: list[dict]) -> dict:
+    """{model: {condition: {kind: n}}}: every set-aside attempt of a planned run (a transcript or a sidecar named
+    `<stem>.attempt<N>.*`), counted once per N by `attempt_kind`. These runs were executed again, so the scored
+    transcripts are conditioned on the rerun not failing the same way; the counts are reported per model x condition
+    so that a reader can see which arm needed more reruns."""
+    out = pathlib.Path(out)
+    attempts: dict[tuple[pathlib.Path, str], set[int]] = {}
+    for f in out.glob("*/*/*/*.attempt*"):
+        match = _ATTEMPT_FILE.match(f.name)
+        if match:
+            attempts.setdefault((f.parent, match["stem"]), set()).add(int(match["n"]))
+    counts: dict = {}
+    for r in plan_runs:
+        tp = transcript_path(out, r["model"], r["condition"], r["effort"], r["task_id"], r["k"])
+        for n in sorted(attempts.get((tp.parent, tp.name[: -len(".jsonl")]), ())):
+            kind = attempt_kind(attempt_path(tp, n))
+            cell = counts.setdefault(r["model"], {}).setdefault(r["condition"], {})
+            cell[kind] = cell.get(kind, 0) + 1
+    return {m: {c: dict(sorted(k.items())) for c, k in sorted(v.items())} for m, v in sorted(counts.items())}
+
+
+def execute_with_retries(argv, prompt, env, transcript, cond, model, *, timeout_s, disallowed=(), parent_env=None,
+                         workdir=None, bwrap=None):
     """`execute`, and while the run ended in HTTP 429: keep that attempt's transcript as `<stem>.attempt<N>.jsonl`, wait
     (exponential backoff with jitter) and run the same run again, at most `max_429_retries()` times. The last attempt
     stays at the normal path. A 429 that says the quota is used up (`quota_scope`) is not retried: waiting minutes
@@ -748,7 +1095,10 @@ def execute_with_retries(argv, prompt, env, transcript, cond, model, *, timeout_
     limit = max_429_retries(parent_env)
     retries: list[dict] = []
     while True:
-        outcome = execute(argv, prompt, env, transcript, cond, model, timeout_s=timeout_s, disallowed=disallowed)
+        # the working folder and the private /tmp are passed only when set (tsbench.core.workdir)
+        extra = {k: v for k, v in (("workdir", workdir), ("bwrap", bwrap)) if v}
+        outcome = execute(argv, prompt, env, transcript, cond, model, timeout_s=timeout_s, disallowed=disallowed,
+                          **extra)
         limited = (outcome.result is not None and bool(outcome.result.get("is_error"))
                    and is_rate_limited(outcome.result))
         if not limited or len(retries) >= limit or quota_scope(outcome.result):
@@ -759,6 +1109,77 @@ def execute_with_retries(argv, prompt, env, transcript, cond, model, *, timeout_
         print(f"HTTP 429 for {transcript.name}: waiting {wait:.0f} s, then retry {len(retries)} of {limit}",
               flush=True)
         sleep(wait)
+
+
+# ------------------------------------------------------------------ the budget guard: whole blocks only
+def block_key(record: dict) -> tuple:
+    """The block of a plan record: (k, task, model, effort). The plan holds each block's conditions next to each other
+    (`plan.run_order_problem`), and the budget guard starts or stops only whole blocks."""
+    return record["k"], record["task_id"], record["model"], record["effort"]
+
+
+def p90(values: list[float]) -> float:
+    """The 90th percentile with linear interpolation between the order statistics (numpy's default); 0 when empty."""
+    xs = sorted(values)
+    if not xs:
+        return 0.0
+    pos = 0.9 * (len(xs) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(xs) - 1)
+    return xs[lo] + (xs[hi] - xs[lo]) * (pos - lo)
+
+
+def run_cost_p90(samples: dict[tuple[str, str], list[float]], model: str, condition: str,
+                 prior: dict[tuple[str, str], list[float]] | None = None) -> float:
+    """The estimated p90 cost of one run. `samples` are the costs booked in this run set, `prior` those of earlier run
+    sets (`--cost-samples`, `read_cost_samples`). For its model x condition: the larger of the p90 of the booked costs
+    and the p90 of the earlier ones, of those that exist. Without either, the same over the model's other conditions.
+    0 when the model has no cost anywhere (without `prior`, the first block of a model reserves nothing)."""
+    prior = prior or {}
+
+    def larger_p90(*groups: list[float]) -> float | None:
+        found = [p90(g) for g in groups if g]
+        return max(found) if found else None
+
+    own = larger_p90(samples.get((model, condition)) or [], prior.get((model, condition)) or [])
+    if own is not None:
+        return own
+    other = larger_p90([c for (m, _c), costs in samples.items() if m == model for c in costs],
+                       [c for (m, _c), costs in prior.items() if m == model for c in costs])
+    return other or 0.0
+
+
+def block_reserve_usd(runs: list[dict], samples: dict[tuple[str, str], list[float]],
+                      prior: dict[tuple[str, str], list[float]] | None = None) -> float:
+    """What the guard reserves before a block starts: the sum of the estimated p90 costs of the runs of the block that
+    will run (`run_cost_p90`)."""
+    return sum(run_cost_p90(samples, r["model"], r["condition"], prior) for r in runs)
+
+
+def read_cost_samples(dirs) -> dict[tuple[str, str], list[float]]:
+    """{(model, condition): [cost_usd, ...]} from the `scores.csv` of earlier run sets (pilot, calibration), read as
+    `tsbench plan estimate` reads them (`plan.estimate.read_samples`): rows without a cost are skipped (a gateway
+    run's cost is empty), and the folders that hold the same model x condition are pooled."""
+    from tsbench.plan import estimate as estimate_mod
+
+    try:
+        cells, _source = estimate_mod.read_samples([str(d) for d in dirs])
+    except SystemExit as e:  # read_samples exits on a missing scores.csv
+        raise Abort(str(e.code).removeprefix("estimate: ")) from None
+    return {key: [cost for samples in classes.values() for cost, _wall in samples] for key, classes in cells.items()}
+
+
+def write_cost_samples(path: pathlib.Path, prior: dict[tuple[str, str], list[float]]) -> None:
+    """The merged earlier costs as a minimal scores.csv (model, condition, class, cost_usd), which `read_cost_samples`
+    reads back to the same samples: the copy kept in inputs/ for commands.sh."""
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(["model", "condition", "class", "cost_usd"])
+    for (model, cond), costs in sorted(prior.items()):
+        for cost in costs:
+            w.writerow([model, cond, "any", repr(float(cost))])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, buf.getvalue())
 
 
 # ------------------------------------------------------------------ manifest
@@ -775,21 +1196,33 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--plan", default=None, metavar="PLAN.JSONL",
                     help="execute this run plan; it replaces --split/--models/--conditions/--effort/--k/--limit")
     ap.add_argument("--split", choices=["pilot", "confirmatory"])
+    ap.add_argument("--task-set", default="v2", choices=["v2", "v3"], dest="task_set",
+                    help="task set of a flags run: v2 (Study 1, frozen) or v3 (Study 2)")
     ap.add_argument("--models", help="comma list of full model ids")
     ap.add_argument("--conditions", help="comma list from A,B,C")
     ap.add_argument("--effort", choices=EFFORTS)
     ap.add_argument("--k", type=int, help="repetitions per task x model x condition")
     ap.add_argument("--budget-usd", type=float, dest="budget_usd", default=None,
-                    help="run-set guard: no run is STARTED once the spent total reaches it; "
-                         "a running call is never cut")
+                    help="run-set guard: no block (k x task x model x effort) is STARTED unless the spent total plus "
+                         "the block's estimated p90 cost stays within it; a started block and a running call are "
+                         "never cut")
+    ap.add_argument("--cost-samples", nargs="+", dest="cost_samples", default=None, metavar="RUNS",
+                    help="run sets (pilot, calibration) whose scores.csv give each model x condition its p90 cost "
+                         "before this run set has booked one; required for confirmatory")
     ap.add_argument("--per-call-usd", type=float, dest="per_call_usd", default=None,
-                    help="optional cap for one call (--max-budget-usd); off by default")
+                    help="optional cap for one call (--max-budget-usd); off by default; refused for confirmatory")
     ap.add_argument("--out", required=True)
     ap.add_argument("--dry-run", action="store_true", dest="dry_run", help="use the fake claude; no cost")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--limit", type=int, default=None, help="first N tasks of the split")
     ap.add_argument("--gateway", action="store_true", help="use ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN")
+    ap.add_argument("--gateway-models", dest="gateway_models", default=None, metavar="FILE",
+                    help="flags form with --gateway: a snapshot of the gateway's /v1/models (its JSON); decides which "
+                         "models are text-only in condition C (a plan file records it instead)")
     ap.add_argument("--i-have-preregistered", dest="preregistered", metavar="DOI", default=None)
+    ap.add_argument("--sealed-plan", dest="sealed_plan", default=None, metavar="PLAN.SEALED.JSON",
+                    help="confirmatory only: the sealed header deposited with the preregistration; its DOI and "
+                         "plan_id must equal --i-have-preregistered and the plan_id of --plan")
     ap.add_argument("--b-venv", dest="b_venv", default=None, metavar="DIR",
                     help="venv of condition B (default: $TSBENCH_B_VENV, else ~/.cache/tsbench/venv-B); "
                          "created from data/conditions/b-stack.txt if missing")
@@ -801,6 +1234,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             ap.error("the following arguments are required: " + ", ".join(missing))
     else:
         given = [f"--{n}" for n in SELECTION_FLAGS if getattr(args, n) is not None]
+        if args.gateway_models is not None:
+            given.append("--gateway-models")
         if given:
             ap.error(f"--plan replaces {', '.join(given)}: the plan is the only source of what runs")
     return args
@@ -881,39 +1316,103 @@ def _main(argv: list[str] | None) -> int:
         if any(r["split"] == "confirmatory" for r in plan.runs):  # the guard follows the run records, not the header
             args.split = "confirmatory"
         args.conditions, args.effort = ",".join(spec["conditions"]), ",".join(spec["efforts"])
-        args.gateway = bool(args.gateway or spec["gateway"])
+        args.task_set = plan_mod.task_set_of(spec)
+        # the plan fixes whether its runs go through a gateway: --gateway on a plan built without it would drop the
+        # cost-samples requirement and all USD booking of a direct run set
+        if args.gateway and not spec["gateway"]:
+            raise Abort("--gateway does not apply to this plan: it was built without --gateway, and a plan file fixes "
+                        "whether its runs go through a gateway; build a gateway plan instead")
+        args.gateway = bool(spec["gateway"])
         if args.budget_usd is None:
             args.budget_usd = plan.header["budget_usd_total"]
 
-    # 1. the confirmatory guard comes before anything else
-    _as_plan_error(plan_mod.require_preregistration, args.split, args.preregistered)
+    # 1. the confirmatory guard comes before anything else. A confirmatory run executes only a plan file (the flags
+    # form would build a plan of its own), whose conditions are those of its run records and hold no exploratory
+    # one, and whose plan_id the sealed header deposited with the preregistration names together with the DOI. It also
+    # needs a clean working tree, so that its manifest names exactly the code that ran (git_dirty: no)
+    if plan is not None:
+        planned_conditions = list(dict.fromkeys([*plan.header["spec"]["conditions"],
+                                                 *(r["condition"] for r in plan.runs)]))
+    else:
+        known = {c.upper(): c for c in cond_mod.CONDITIONS}
+        planned_conditions = [known.get(c.strip().upper(), c.strip()) for c in (args.conditions or "").split(",")
+                              if c.strip()]
+    _as_plan_error(plan_mod.require_preregistration, args.split, args.preregistered, planned_conditions)
+    sealed_budget = None  # the budget of the sealed header deposited with the preregistration (confirmatory)
+    if args.sealed_plan and args.split != "confirmatory":
+        raise Abort("--sealed-plan is for the confirmatory split only")
+    if args.split == "confirmatory":
+        if plan is None:
+            raise Abort("a confirmatory run needs --plan (the clear plan) and --sealed-plan (the sealed header "
+                        "deposited with the preregistration); the flags form is refused for the confirmatory split")
+        if not args.sealed_plan:
+            raise Abort("a confirmatory run needs --sealed-plan, the sealed header deposited with the preregistration")
+        sealed = _as_plan_error(plan_mod.check_sealed_plan, args.sealed_plan, plan, args.preregistered)
+        # the plan_id covers the run records, not the budget: the sealed header's budget is the preregistered one,
+        # and neither --budget-usd (also on --resume) nor the clear plan's header may raise it
+        sealed_budget = float(sealed.header["budget_usd_total"])
+        if float(args.budget_usd) > sealed_budget:
+            raise Abort(f"--budget-usd {float(args.budget_usd)} exceeds the budget of the sealed plan (USD "
+                        f"{sealed_budget}); a confirmatory run, also on --resume, may lower it but not raise it")
+        if args.per_call_usd is not None:  # the cap shrinks with the rest of the budget (`min(budget - spent, cap)`)
+            raise Abort("--per-call-usd is refused for a confirmatory run: a call cut by the cap ends in "
+                        "error_max_budget_usd and would be scored as a wrong answer")
+        # a gateway run books no USD and has no USD guard (no block reserves anything): it needs no cost samples
+        if not args.cost_samples and not args.gateway:
+            raise Abort("a confirmatory run needs --cost-samples (the pilot and calibration run sets whose scores.csv "
+                        "give each model x condition its p90 cost): without them the first block of every model "
+                        "reserves nothing against the budget")
+        why = dirty_tree_problem(tree_status())
+        if why:
+            raise Abort(f"a confirmatory run needs a clean working tree: {why}; commit, move or remove them first")
+    # the earlier costs the budget guard reserves from before this run set has booked its own
+    prior_costs = read_cost_samples(args.cost_samples) if args.cost_samples else {}
+    if args.split == "confirmatory" and not args.gateway:
+        plan_models = list(dict.fromkeys(r["model"] for r in plan.runs))
+        lacking = [mm for mm in plan_models if not any(key[0] == mm for key in prior_costs)]
+        if lacking:
+            raise Abort(f"--cost-samples hold no cost sample of {', '.join(lacking)}: the first block of that model "
+                        "would reserve nothing; add a run set that ran it")
 
     # 2. argument checks (the flags form shares them with `tsbench plan build`)
     if args.plan is None:
         spec = _as_plan_error(plan_mod.spec_from_flags, split=args.split, models=args.models,
                               conditions=args.conditions, efforts=args.effort, k=args.k, budget_usd=args.budget_usd,
-                              limit=args.limit, gateway=args.gateway)
+                              limit=args.limit, gateway=args.gateway, task_set=args.task_set)
     if args.budget_usd <= 0:
         raise Abort("--budget-usd must be > 0")
     if args.per_call_usd is not None and args.per_call_usd <= 0:
         raise Abort("--per-call-usd must be > 0")
+    why = low_disk([out, workdir_mod.base_dir()])  # a full disk cut a transcript once: refuse to start below this
+    if why:
+        raise Abort(f"too little free space: {why}")
 
-    # 3. pinned library
-    try:
-        ts_version = importlib.metadata.version("tanabesugano")
-    except importlib.metadata.PackageNotFoundError as e:
-        raise Abort("tanabesugano is not installed") from e
+    # 3. pinned library: the version of the interpreter that runs the MCP server (its `python`), which need not be the
+    # harness's own. A dry run without a server falls back to the harness's metadata.
+    ts_version = server_tanabesugano_version(find_mcp_command(REPO_ROOT))
+    if ts_version is None and args.dry_run:
+        try:
+            ts_version = importlib.metadata.version("tanabesugano")
+        except importlib.metadata.PackageNotFoundError:
+            ts_version = None
+    if ts_version is None:
+        raise Abort("tanabesugano is not installed")
     if ts_version != REQUIRED_TANABESUGANO:
-        raise Abort(f"tanabesugano=={REQUIRED_TANABESUGANO} required, found {ts_version}")
+        raise Abort(f"tanabesugano=={REQUIRED_TANABESUGANO} required, found {ts_version} (the interpreter of the MCP "
+                    "server)")
 
     # 4. the plan: given, or built in memory from the flags
     stored_plan = False  # the flags form took the plan file of the first invocation, with the pins it wrote
     if plan is None:
         try:
             # the claude version is pinned below from the live session; B is built by the session when it is missing
-            plan = _as_plan_error(plan_mod.build_from_spec, spec, b_venv=args.b_venv, claude_cli_version=None)
+            snapshot = cond_mod.read_gateway_models(args.gateway_models) if args.gateway_models else None
+            plan = _as_plan_error(plan_mod.build_from_spec, spec, b_venv=args.b_venv, claude_cli_version=None,
+                                  gateway_models=snapshot)
         except b_stack.BStackError as e:
             raise Abort(f"B stack: {e}") from e
+        except cond_mod.GatewayModelsError as e:
+            raise Abort(str(e)) from e
         if args.resume and args.split == "pilot":  # keep the file (and its timestamp) that the first invocation wrote
             try:
                 earlier = plan_mod.load_plan(out / plan_mod.PLAN_NAME)
@@ -932,6 +1431,10 @@ def _main(argv: list[str] | None) -> int:
             if why:
                 raise Abort(why)
     for r in plan.runs:
+        try:  # a record without disallowed_tools gets the live rule, which needs the plan's /v1/models snapshot
+            disallowed_of(r, bool(args.gateway))
+        except cond_mod.GatewayModelsError as e:
+            raise Abort(f"{r['run_id']}: {e}; the record has no disallowed_tools") from e
         if plan_mod.tools_expected(r["condition"]) != r["tools_expected"]:
             raise Abort(f"{r['run_id']}: tools_expected in the plan disagrees with conditions.py")
         # a record without answer_schema is `fit`
@@ -945,14 +1448,30 @@ def _main(argv: list[str] | None) -> int:
         # tools): what it stores must be what the code builds now
         if "expected_flags" in r and list(r["expected_flags"]) != plan_mod.EXPECTED_FLAGS[r["condition"]]:
             raise Abort(f"{r['run_id']}: expected_flags in the plan disagrees with conditions.py")
+        try:
+            sent = plan_mod.effort_used_of(r)
+        except plan_mod.PlanError as e:
+            raise Abort(str(e)) from e
         if "argv_template" in r and r["argv_template"] != plan_mod.argv_template(
-                r["condition"], r["model"], r["effort"], r["max_turns"], live_schema.name,
+                r["condition"], r["model"], sent, r["max_turns"], live_schema.name,
                 disallowed_of(r, bool(args.gateway))):
             raise Abort(f"{r['run_id']}: argv_template in the plan disagrees with build_argv")
+
+    # the plan_id does not cover the order of the records: the order recorded in the header (seed and rule) is
+    # recomputed here, so a re-sorted file cannot run under the same plan_id. A confirmatory plan must record it.
+    if args.split == "confirmatory" and not plan.header.get("run_order"):
+        raise Abort("a confirmatory plan must record its seeded run order (header run_order)")
+    why = plan_mod.run_order_problem(plan)
+    if why:
+        raise Abort(why)
 
     session = Session.create(dry_run=args.dry_run, gateway=args.gateway, b_venv=args.b_venv,
                              need_b=any(r["condition"] == "B" for r in plan.runs), out=out)
     try:
+        hidden = workdir_mod.hidden_by_private_tmp({"--out": out}) if session.bwrap else []
+        if hidden:  # claude reads its system prompt from <out>/system-prompts/
+            raise Abort("below /tmp, which every run sees replaced by its private /tmp: " + "; ".join(hidden)
+                        + "; use another --out folder")
         live_claude = None if args.dry_run else session.real_claude_version
         if args.plan is None and live_claude and not stored_plan:
             plan.header["pins"]["claude_cli_version"] = live_claude  # the flags form: the plan describes this very run
@@ -966,7 +1485,8 @@ def _main(argv: list[str] | None) -> int:
             print(f"WARNING pin drift (pilot, recorded in the manifest): {d['pin']}: planned {d['planned']!r}, "
                   f"live {d['live']!r}", file=sys.stderr, flush=True)
         with run_set_lock(out):
-            return _run(args, session, out, plan, ts_version, drift, given=given, raw_argv=raw_argv)
+            return _run(args, session, out, plan, ts_version, drift, given=given, raw_argv=raw_argv,
+                        plan_budget_usd=sealed_budget)
     finally:
         session.close()
 
@@ -988,17 +1508,22 @@ def run_set_lock(out: pathlib.Path):
         yield
 
 
-# Gateway models that call Bash with the probe script verbatim; the first one in the plan runs the sandbox probe.
-GATEWAY_PROBE_MODELS = ("gwdg-qwen3.5-397b", "gwdg-qwen3-coder-next")
+# Gateway models that call Bash with the probe script verbatim; the first one runs the sandbox probe of a gateway run.
+GATEWAY_PROBE_MODELS = ("qwen3.5-397b-a17b", "qwen3-coder-next")
 
 
-def probe_model_for(models: list[str], gateway: bool) -> str:
-    """The model of the sandbox probe. Direct: `sandbox_mod.PROBE_MODEL`. Gateway: the first of `GATEWAY_PROBE_MODELS`
-    that the plan has, else the first plan model by name. The order of `--models` never decides it: a small model
-    that mangles tool arguments would not run the script, and that says nothing about the sandbox."""
-    if not gateway:
-        return sandbox_mod.PROBE_MODEL
-    return next((m for m in GATEWAY_PROBE_MODELS if m in models), None) or min(models)
+def probe_model_for(gateway: bool) -> str:
+    """The model of the sandbox probe. Direct: `sandbox_mod.PROBE_MODEL`. Gateway: the first of `GATEWAY_PROBE_MODELS`,
+    whatever models the plan has. Neither the plan nor the order of `--models` decides it: a model that does not run the
+    script verbatim (qwen3-30b-a3b-instruct-2507 printed no marker) would say nothing about the sandbox."""
+    return GATEWAY_PROBE_MODELS[0] if gateway else sandbox_mod.PROBE_MODEL
+
+
+def reusable_probe_model(gateway: bool) -> str | None:
+    """The model a probe record must have been made by for the runner to reuse it: for a gateway run set the fixed
+    probe model (a record of `tsbench doctor --gateway --probe --model X` with another X is probed again); on the
+    direct API None (a passing record of any model is reused)."""
+    return probe_model_for(True) if gateway else None
 
 
 SYSTEM_PROMPTS_DIR = "system-prompts"
@@ -1033,7 +1558,7 @@ def recorded_args(args, session: Session, out: pathlib.Path) -> dict:
     d = dict(vars(args))
     if d.get("gateway"):  # the endpoint the run really used: scheme, host and port of ANTHROPIC_BASE_URL, no token
         d["gateway_url"] = cond_mod.gateway_base_url(session.env.get("ANTHROPIC_BASE_URL"))
-    for key in ("out", "plan", "b_venv"):
+    for key in ("out", "plan", "b_venv", "sealed_plan", "gateway_models"):
         v = d.get(key)
         if not v:
             continue
@@ -1042,6 +1567,15 @@ def recorded_args(args, session: Session, out: pathlib.Path) -> dict:
             d[key] = pth.resolve().relative_to(session.repo).as_posix()
         except ValueError:
             d[key] = redact(str(pth), session.placeholders(out if key != "out" else None))
+    if d.get("cost_samples"):
+        rel = []
+        for v in d["cost_samples"]:
+            pth = pathlib.Path(v).absolute()
+            try:
+                rel.append(pth.resolve().relative_to(session.repo).as_posix())
+            except ValueError:
+                rel.append(redact(str(pth), session.placeholders(out)))
+        d["cost_samples"] = rel
     return d
 
 
@@ -1056,28 +1590,76 @@ def holds_run_set(out: pathlib.Path) -> bool:
 
 
 def disallowed_of(r: dict, gateway: bool) -> list[str]:
-    """The tools a run blocks: the plan record decides; a record without the field gets the live rule."""
+    """The tools a run blocks: the plan record decides; a record without the field gets the live rule, which for a
+    gateway C run has no /v1/models snapshot and raises GatewayModelsError (checked before the session starts)."""
     if "disallowed_tools" in r:
         return list(r["disallowed_tools"])
     return cond_mod.disallowed_tools(r["condition"], r["model"], gateway)
 
 
-def argv_of(session: Session, out: pathlib.Path, r: dict, per_call: float | None, disallowed: list[str]) -> list[str]:
-    """The claude argv of one plan record."""
+def server_tanabesugano_version(mcp_command: str | None) -> str | None:
+    """The tanabesugano version of the interpreter that runs the MCP server: the `python` next to `mcp_command` (a
+    console script of that environment) asked for its metadata. None when there is no such interpreter or it gives no
+    answer. The harness's own interpreter may be another environment (`find_mcp_command` prefers <repo>/.venv)."""
+    if not mcp_command:
+        return None
+    python = pathlib.Path(mcp_command).parent / "python"
+    if not python.exists():
+        return None
+    try:
+        done = subprocess.run([str(python), "-I", "-c", "import importlib.metadata as m; "
+                               "print(m.version('tanabesugano'))"], capture_output=True, text=True, encoding="utf-8",
+                              timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    text = done.stdout.strip()
+    return text if done.returncode == 0 and text else None
+
+
+def warm_up_mismatch(warmup: dict | None) -> list[str]:
+    """The init mismatch of a condition C warm-up whose tools/list listing differs from the golden one, or []: the
+    listing is compared only when the warm-up got one (a failed warm-up is flagged `mcp_warmup_failed` instead, and
+    claude's own init check still runs)."""
+    if not warmup or warmup.get("listing_matches") is not False:
+        return []
+    problems = "; ".join(warmup.get("listing_problems") or [])
+    return [f"MCP tools/list before the run: listing sha256 {str(warmup.get('listing_sha256'))[:16]} differs from the "
+            f"golden {str(warmup.get('golden_listing_sha256'))[:16]}" + (f" ({problems})" if problems else "")]
+
+
+def warm_mcp(session: Session, env: dict[str, str]) -> dict | None:
+    """Condition C: start the MCP server once through the session's ts.json, right before the run, so that claude's
+    own start finds its files in the page cache (`tsbench.run.mcp_warm`). None in a dry run: the fake starts no
+    server."""
+    if session.dry_run:
+        return None
+    return mcp_warm.warm(session.ts_json_path, env, base=session.cfg_dir)
+
+
+def argv_of(session: Session, out: pathlib.Path, r: dict, per_call: float | None, disallowed: list[str],
+            files: dict | None = None) -> list[str]:
+    """The claude argv of one plan record. `files`: the per-run sandbox settings and MCP config (`Session.run_files`);
+    without them the session's own files (whose settings keep the run folder as a placeholder)."""
     cond = cond_mod.get(r["condition"])
-    return build_argv(session.claude_argv, cond, r["model"], r["effort"], per_call,
+    settings = (files or {}).get("settings_path") or session.settings_path
+    ts_json = (files or {}).get("ts_json_path") or session.ts_json_path
+    return build_argv(session.claude_argv, cond, r["model"], plan_mod.effort_used_of(r), per_call,
                       system_prompt_file=system_prompt_path(out, r),
-                      settings_path=str(session.settings_path) if cond.uses_settings else None,
-                      mcp_config_path=str(session.ts_json_path) if cond.uses_mcp else None,
+                      settings_path=str(settings) if cond.uses_settings else None,
+                      mcp_config_path=str(ts_json) if cond.uses_mcp else None,
                       max_turns=r["max_turns"],
                       answer_schema=r.get("answer_schema") or cond_mod.DEFAULT_ANSWER_SCHEMA,
                       disallowed_tools=disallowed)
 
 
 def manifest_view(meta: dict) -> dict:
-    """What one run sidecar contributes to the manifest lists (`flagged_runs`, `reported_models`, `aborted_cells`)."""
+    """What one run sidecar contributes to the manifest lists (`flagged_runs`, `reported_models`, `aborted_cells`,
+    `archives`, `model_windows`)."""
     return {"flags": list(meta.get("flags") or []), "reported_model": meta.get("reported_model"),
-            "aborted": bool(meta.get("cell_aborted")), "mismatches": list(meta.get("init_mismatches") or [])}
+            "aborted": bool(meta.get("cell_aborted")), "mismatches": list(meta.get("init_mismatches") or []),
+            "outcome": meta.get("outcome"), "archive_sha256": (meta.get("workdir_archive") or {}).get("sha256"),
+            "api_models": list(meta.get("api_models") or []), "started_utc": meta.get("started_utc"),
+            "ended_utc": meta.get("ended_utc"), "init_retries": len(meta.get("init_retries") or [])}
 
 
 def sidecar_facts_from_transcript(tp: pathlib.Path, r: dict, disallowed: list[str]) -> dict:
@@ -1108,6 +1690,8 @@ def sidecar_facts_from_transcript(tp: pathlib.Path, r: dict, disallowed: list[st
         if f.is_file() and sha:
             artifacts.append({"name": f.name, "sha256": sha})
     return {
+        "api_models": api_models_of(events), "thinking_observed": thinking_observed(events),
+        "outcome": "no_result" if result is None else "api_error" if is_api_error(result) else "result",
         "flags": flags + f2, "flag_details": details,
         "init_mismatches": (cond_mod.check_init(cond, init, r["model"], disallowed) if init
                             else ["no init event in the transcript"]),
@@ -1122,10 +1706,35 @@ def manifest_lists(plan: list[dict], views: dict[str, dict]) -> dict:
     """`flagged_runs`, `reported_models` and `aborted_cells` of the manifest from the views of every planned run that
     has a sidecar (this invocation's runs and those of earlier invocations), in plan order."""
     flagged, reported, cells = [], {}, {}
+    outcomes: dict[str, int] = {}
+    by_condition: dict[str, dict[str, int]] = {}
+    archives: dict[str, str] = {}
+    windows: dict[str, dict] = {}
+    without_result: list[dict] = []
+    init_retries: list[dict] = []
     for r in plan:
         view = views.get(r["run_id"])
         if view is None:
             continue
+        if view.get("init_retries"):
+            init_retries.append({"run_id": r["run_id"], "retries": view["init_retries"]})
+        kind = view.get("outcome")
+        if kind:
+            outcomes[kind] = outcomes.get(kind, 0) + 1
+            cond_counts = by_condition.setdefault(r["condition"], {})
+            cond_counts[kind] = cond_counts.get(kind, 0) + 1
+            if kind != "result":  # every run without a result event (or with an API error) is listed by name
+                without_result.append({"run_id": r["run_id"], "outcome": kind})
+        if view.get("archive_sha256"):
+            archives[r["run_id"]] = view["archive_sha256"]
+        w = windows.setdefault(r["model"], {"api_models": [], "first_started_utc": None, "last_ended_utc": None})
+        for served in view.get("api_models") or []:
+            if served not in w["api_models"]:
+                w["api_models"].append(served)
+        if view.get("started_utc") and (w["first_started_utc"] is None or view["started_utc"] < w["first_started_utc"]):
+            w["first_started_utc"] = view["started_utc"]
+        if view.get("ended_utc") and (w["last_ended_utc"] is None or view["ended_utc"] > w["last_ended_utc"]):
+            w["last_ended_utc"] = view["ended_utc"]
         if view["flags"]:
             flagged.append({"run_id": r["run_id"], "flags": view["flags"]})
         if view["reported_model"]:
@@ -1135,6 +1744,19 @@ def manifest_lists(plan: list[dict], views: dict[str, dict]) -> dict:
             cells[cell] = {"model": cell[0], "condition": cell[1], "effort": cell[2], "first_run": r["run_id"],
                            "reasons": view["mismatches"]}
     return {"flagged_runs": flagged, "aborted_cells": list(cells.values()),
+            "outcomes": dict(sorted(outcomes.items())),
+            # per condition, so that an init_abort or a not_run of one condition is never hidden in the total
+            "outcomes_by_condition": {c: dict(sorted(v.items())) for c, v in sorted(by_condition.items())},
+            # the sha256 of every run's working-folder archive; per requested model the ids the API served (more
+            # than one is a warning) and the first start and last end of its runs
+            "archives": archives,
+            "model_windows": {mm: {**w, "api_models": sorted(w["api_models"]),
+                                   "several_api_models": len(w["api_models"]) > 1}
+                              for mm, w in sorted(windows.items())},
+            "runs_without_result": without_result,
+            # the runs whose init check failed and that were started again, with the number of such retries
+            "init_retries": init_retries,
+            "sidecars": sum(1 for r in plan if r["run_id"] in views),
             "reported_models": {mm: {cc: sorted(v) for cc, v in d.items()} for mm, d in reported.items()}}
 
 
@@ -1147,8 +1769,29 @@ def _earlier_start(manifest_path: pathlib.Path) -> str | None:
     return start if isinstance(start, str) else None
 
 
+def _earlier_budget(manifest_path: pathlib.Path) -> tuple[float | None, list]:
+    """`budget_usd` and `budget_changes` of the manifest an earlier invocation left, or (None, [])."""
+    try:
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        budget, changes = m.get("budget_usd"), m.get("budget_changes")
+    except (OSError, ValueError, AttributeError):
+        return None, []
+    return (float(budget) if isinstance(budget, (int, float)) else None,
+            list(changes) if isinstance(changes, list) else [])
+
+
+def budget_changes_of(budget: float, plan_budget: float, earlier: float | None, changes: list, *,
+                      resume: bool) -> list:
+    """The record of budget changes of a run set: the earlier ones, and one more when this invocation's budget
+    differs from the one before it (the earlier invocation's on --resume, else the plan's)."""
+    before = earlier if resume and earlier is not None else plan_budget
+    if budget == before:
+        return list(changes)
+    return [*changes, {"at_utc": utcnow(), "from_usd": before, "to_usd": budget, "resume": bool(resume)}]
+
+
 def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift, *, given: dict | None = None,
-         raw_argv: list[str] | None = None) -> int:
+         raw_argv: list[str] | None = None, plan_budget_usd: float | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     manifest_path = out / "MANIFEST.json"
     sealed_split = args.split == "confirmatory"
@@ -1173,6 +1816,7 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
         raise Abort(f"{out} already holds a run set (MANIFEST.json or transcripts); continue it with --resume, or use "
                     "a new --out folder")
     first_start = _earlier_start(manifest_path) if args.resume else None  # the run set began with the first invocation
+    earlier_budget, earlier_changes = _earlier_budget(manifest_path) if args.resume else (None, [])
     if manifest_path.exists():
         stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%S%fZ")
         manifest_path.rename(out / f"MANIFEST.prev-{stamp}.json")
@@ -1194,23 +1838,28 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
     planned = len(plan)
     efforts = list(dict.fromkeys(r["effort"] for r in plan))
     models = list(dict.fromkeys(r["model"] for r in plan))
-    conds = list(dict.fromkeys(r["condition"] for r in plan))
+    present = {r["condition"] for r in plan}  # in the spec's order, not in the seeded run order of the plan
+    conds = [c for c in plan_obj.header["spec"]["conditions"] if c in present] + sorted(
+        present - set(plan_obj.header["spec"]["conditions"]))
     budget = float(args.budget_usd)
+    plan_budget = float(plan_obj.header["budget_usd_total"] if plan_budget_usd is None else plan_budget_usd)
     env_names = sorted(set(session.env) | ({"FAKE_SEED"} if args.dry_run else set()))
     git_commit = git_output(REPO_ROOT, "rev-parse", "HEAD")
     git_dirty = git_output(REPO_ROOT, "status", "--porcelain")
     claude_ver = ({"used": "fake", "fake": "fake-0", "real": session.real_claude_version} if args.dry_run
-                  else {"used": "real", "real": session.claude_version})
+                  else {"used": "real", "real": session.claude_version,
+                        # the binary that ran, by content: the frozen copy of tools/expected-versions.txt
+                        "sha256": versions.file_sha256(session.real_claude) if session.real_claude else None})
     task_ids = list(dict.fromkeys(r["task_id"] for r in plan))
     host, host_source = host_label(os.environ, plan_obj.plan_id)
 
     m: dict = {
-        "schema": 2, "finished": False, "interrupted": False,
+        "schema": MANIFEST_SCHEMA, "finished": False, "interrupted": False,
         "git_commit": git_commit, "git_dirty": None if git_dirty is None else ("yes" if git_dirty else "no"),
         "claude_version": claude_ver,
         "python_version": sys.version, "tanabesugano_version": ts_version,
         "host": host, "host_source": host_source, "platform": platform.platform(),
-        "sandbox": sandbox_mod.method_info(None, args.dry_run),
+        "sandbox": sandbox_mod.method_info(None, args.dry_run, probe_model=probe_model_for(bool(args.gateway))),
         "start_time_utc": first_start or utcnow(), "end_time_utc": None,
         "args": recorded_args(args, session, out),
         # the literal child PATH per condition (host paths as placeholders, see `placeholders`)
@@ -1225,6 +1874,17 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
                    "not_run_probe_not_evaluable": 0, "not_run_budget": 0, "not_run_quota": 0},
         "aborted_cells": [], "flagged_runs": [],
         "total_cost_usd": 0.0, "estimated_cost_usd": 0.0, "budget_usd": budget, "stopped_by_budget": False,
+        # the plan's budget (confirmatory: the sealed header's) and every invocation whose --budget-usd differed from
+        # the one before it: [{at_utc, from_usd, to_usd, resume}]
+        "budget_plan_usd": plan_budget,
+        "budget_changes": budget_changes_of(budget, plan_budget, earlier_budget, earlier_changes,
+                                            resume=bool(args.resume)),
+        # set when the budget guard stopped before a block: {run_id (the block's first run not started), spent_usd,
+        # reserve_usd (the block's estimated p90), budget_usd}
+        "budget_stop": None,
+        # the earlier costs (--cost-samples) the guard reserves from, kept in inputs/cost_samples/scores.csv:
+        # {file, sha256, models_conditions: [[model, condition, n samples], ...]}; None without --cost-samples
+        "cost_samples": None,
         # set when the quota ended the run:
         # {reason: quota_exhausted, scope: daily|monthly|unknown|None, after_runs, run_id}
         "stop": None,
@@ -1233,6 +1893,9 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
         "plan_file": None if plan_file is None else plan_file.name,
         "plan_sealed": sealed_split, "tasks_sha256": plan_obj.header["tasks_sha256"],
         "pin_drift": drift, "transcripts": {},
+        # per model x condition, the set-aside attempts of runs that were executed again, by cause (`rerun_counts`):
+        # init_retry, rate_limited, api_error, error_zero_cost, no_result, spawn_failed, crash, other
+        "reruns": {},
     }
     counts = m["counts"]
 
@@ -1258,31 +1921,43 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
             spent += cost
 
     done_before: dict[int, bool] = {}
+    cost_samples: dict[tuple[str, str], list[float]] = {}  # (model, condition) -> costs booked in this run set
     if args.resume:
         for idx, r in enumerate(plan):
             done_tp = transcript_path(out, r["model"], r["condition"], r["effort"], r["task_id"], r["k"])
-            ok, cost = transcript_status(done_tp)
-            book(paid_attempts_cost(done_tp))  # the paid errors that earlier invocations set aside
+            ok, cost = transcript_status(done_tp, not args.gateway)
+            book(paid_attempts_cost(done_tp, not args.gateway))  # the attempts that earlier invocations set aside
             if ok:
                 done_before[idx] = True
                 book(cost)
+                cost_samples.setdefault((r["model"], r["condition"]), []).append(cost)
                 # every finished transcript is listed, also when a budget or quota stop ends this invocation early
                 m["transcripts"][r["run_id"]] = _sha256_file(done_tp)
             else:  # an unfinished attempt at the normal path is money on disk before the guard lets the run start
-                book(unfinished_cost(done_tp))
+                book(unfinished_cost(done_tp, not args.gateway))
             try:  # what an earlier invocation recorded about this run stays in the manifest until the run is redone
                 views[r["run_id"]] = manifest_view(json.loads(meta_path(done_tp).read_text(encoding="utf-8")))
             except (OSError, ValueError, AttributeError):
                 pass
+    m["reruns"] = rerun_counts(out, plan)
     m["b_stack"] = session.b_stack if "B" in conds else None
     if "B" not in conds:
-        m["sandbox"] = {"method": "n/a (condition B not requested)", "reason": None, "container": None, "probe": None}
+        m["sandbox"] = {"method": "n/a (condition B not requested)", "reason": None, "container": None, "probe": None,
+                       "probe_model": None}
     elif not args.dry_run:  # a still valid probe from an earlier invocation
         earlier = sandbox_mod.load_reusable_probe(out, session.claude_version, session.settings_sha256,
                                                   (session.b_stack or {}).get("digest"),
-                                                  auth=sandbox_mod.auth_mode(session))
+                                                  auth=sandbox_mod.auth_mode(session),
+                                                  model=reusable_probe_model(bool(args.gateway)))
         if earlier is not None:
-            m["sandbox"] = sandbox_mod.method_info(earlier, False)
+            m["sandbox"] = sandbox_mod.method_info(earlier, False, probe_model=probe_model_for(bool(args.gateway)))
+    # the earlier costs that the budget guard reserves from (--cost-samples), with a copy in inputs/ for commands.sh
+    prior_costs = read_cost_samples(args.cost_samples) if args.cost_samples else {}
+    if prior_costs:
+        copy = out / inputs_mod.INPUTS_DIR / "cost_samples" / "scores.csv"
+        write_cost_samples(copy, prior_costs)
+        m["cost_samples"] = {"file": copy.relative_to(out).as_posix(), "sha256": sha256_file(copy),
+                             "models_conditions": [[mm, c, len(v)] for (mm, c), v in sorted(prior_costs.items())]}
     save()
     # the inputs next to the outputs (inputs/, run_set.json, README.md); README again when the run ends
     given = dict(vars(args)) if given is None else given
@@ -1296,7 +1971,7 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
     # blocked: the probe failed, B is skipped. not_evaluable: the probe ended in an API error, so nothing was checked;
     # B does not run in this invocation either (no B run in an unchecked sandbox) and --resume probes again.
     sandbox_state = {"checked": False, "blocked": False, "not_evaluable": False}
-    probe_model = probe_model_for(models, bool(args.gateway))
+    probe_model = probe_model_for(bool(args.gateway))
 
     def ensure_sandbox() -> None:
         sandbox_state["checked"] = True
@@ -1304,14 +1979,15 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
             return
         rec = sandbox_mod.load_reusable_probe(out, session.claude_version, session.settings_sha256,
                                               (session.b_stack or {}).get("digest"),
-                                              auth=sandbox_mod.auth_mode(session))
+                                              auth=sandbox_mod.auth_mode(session),
+                                              model=reusable_probe_model(bool(args.gateway)))
         if rec is None:
             print("sandbox probe: running (one real call, cost counts toward the budget)", flush=True)
             rec = sandbox_probe.run_probe(session, out, model=probe_model, remaining_usd=budget - spent)
             book(rec["cost_usd"])
         else:
             print("sandbox probe: reusing sandbox_probe.json (version and settings hash match)", flush=True)
-        m["sandbox"] = sandbox_mod.method_info(rec, False)
+        m["sandbox"] = sandbox_mod.method_info(rec, False, probe_model=probe_model)
         if rec["passed"] is None:  # an API error: nothing was tested, nothing failed. The next invocation probes again
             sandbox_state["not_evaluable"] = True
             print("sandbox probe NOT EVALUABLE: condition B is not run now and not marked failed; "
@@ -1321,21 +1997,53 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
             print("sandbox probe FAILED: condition B is skipped. " + m["sandbox"]["reason"],
                   file=sys.stderr, flush=True)
 
+    def record_not_run(rr: dict, reason: str) -> None:
+        """The sidecar of a plan entry that does not start in this invocation: `outcome: not_run` and why, so that every
+        entry of the plan has a named outcome. Nothing is charged; a later --resume runs the entry and replaces it.
+        A sidecar that an earlier attempt of this entry left (with its own outcome) is kept."""
+        tp_ = transcript_path(out, rr["model"], rr["condition"], rr["effort"], rr["task_id"], rr["k"])
+        try:
+            earlier_meta = json.loads(meta_path(tp_).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            earlier_meta = None
+        if isinstance(earlier_meta, dict) and earlier_meta.get("outcome") not in (None, "not_run"):
+            return
+        meta_ = {
+            "run_id": rr["run_id"], "model": rr["model"], "condition": rr["condition"], "effort": rr["effort"],
+            "task_id": rr["task_id"], "k": rr["k"], "outcome": "not_run", "not_run_reason": reason,
+            "argv": None, "prompt_via": "stdin", "exit_code": None, "wall_time_s": None, "stderr_tail": "",
+            "env_var_names": env_names, "sandbox_method": None, "retries": [], "earlier_attempt": None,
+            "disallowed_tools": disallowed_of(rr, bool(args.gateway)), "max_turns": rr["max_turns"],
+            "wall_timeout_s": wall_timeout_of(rr),
+            "flags": [], "flag_details": {}, "init_mismatches": [], "reported_model": None, "cost_usd": 0.0,
+            "cost_unknown": False, "timed_out": False, "cell_aborted": False, "claude_version": session.claude_version,
+            "started_utc": None, "plan_id": plan_obj.plan_id, "prompt_sha256": rr["prompt_sha256"],
+            "system_prompt_sha256": rr["system_prompt_sha256"], "artifacts": [], "image_sha_match": None,
+            "workdir_archive": None, "workdir_error": None, "private_tmp": bool(session.bwrap),
+            "sandbox_settings_run_sha256": None, "mcp_warmup": None, "init_retries": [],
+        }
+        write_json_atomic(meta_path(tp_), session.record(meta_, out))
+        views[rr["run_id"]] = manifest_view(meta_)
+
+    NOT_RUN_REASON = {"not_run_budget": "budget", "not_run_quota": "quota", "not_run_api_errors": "api_errors",
+                      "not_run_disk": "disk_low", "not_run_init_abort": "init_abort_stop"}
+
     def tally_rest(start: int, bucket: str = "not_run_budget") -> None:
-        """The budget (or the quota) stopped the run at plan index `start`: classify everything not executed; what is
-        left over goes into `bucket`."""
+        """The budget (or the quota) stopped the run at plan index `start`: classify everything not executed (each gets
+        a `not_run` sidecar); what is left over goes into `bucket`."""
         for j in range(start, planned):
             rr = plan[j]
             if j in done_before:  # finished in an earlier invocation, whatever happened to its cell since
                 counts["skipped"] += 1
-            elif (rr["model"], rr["condition"], rr["effort"]) in aborted:
-                counts["aborted"] += 1
             elif rr["condition"] == "B" and sandbox_state["blocked"]:
                 counts["not_run_sandbox"] += 1
+                record_not_run(rr, "sandbox_probe_failed")
             elif rr["condition"] == "B" and sandbox_state["not_evaluable"]:
                 counts["not_run_probe_not_evaluable"] += 1
+                record_not_run(rr, "sandbox_probe_not_evaluable")
             else:
                 counts[bucket] = counts.get(bucket, 0) + 1  # `not_run_api_errors` exists only after such a stop
+                record_not_run(rr, NOT_RUN_REASON.get(bucket, bucket))
 
     per_call_cap = getattr(args, "per_call_usd", None)  # None: no per-call cap (the default)
     interrupted = False
@@ -1343,8 +2051,10 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
     stop_after = max_429_in_a_row()
     in_a_row = 0  # runs in a row that ended in HTTP 429 after their retries
     stop_after_errors = max_api_errors_in_a_row()
-    errors_in_a_row = 0  # runs in a row that ended in another API error or without a result (a 429 is neither)
+    errors_in_a_row = 0  # runs in a row that ended in an API error other than 429 (a 429 or a timeout is neither)
     failed_runs = answered_runs = 0  # runs of this invocation without an answer (not a 429), and with one
+    rid = None  # the run in progress, named by `stop` when a crash ends the invocation
+    current_block = None  # block_key of the block in progress (the budget guard decides at its first run)
     try:
         for idx, r in enumerate(plan):
             tid, effort = r["task_id"], r["effort"]
@@ -1364,7 +2074,8 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
                             "sandbox_method": (m.get("sandbox") or {}).get("method") if r["condition"] == "B"
                             else "n/a",
                             "retries": [], "earlier_attempt": None, "disallowed_tools": disallowed,
-                            "max_turns": r["max_turns"], "timed_out": False, "cell_aborted": False,
+                            "max_turns": r["max_turns"], "wall_timeout_s": wall_timeout_of(r), "timed_out": False,
+                            "cell_aborted": False,
                             "claude_version": session.claude_version, "started_utc": None,
                             "plan_id": plan_obj.plan_id, "prompt_sha256": r["prompt_sha256"],
                             "system_prompt_sha256": r["system_prompt_sha256"],
@@ -1378,13 +2089,37 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
                         views[rid] = manifest_view(meta)
                         save()
                 continue
-            if cell in aborted:
-                counts["aborted"] += 1
-                continue
-            if spent >= budget:  # run-set guard: never START a run once the total is reached
-                m["stopped_by_budget"] = True
-                tally_rest(idx)
-                print(f"budget reached (spent USD {spent:.4f} of {budget:.2f}); stopping cleanly", flush=True)
+            if block_key(r) != current_block:  # the first run of a block that is not done yet: the budget guard
+                current_block = block_key(r)
+                block = [plan[j] for j in range(idx, planned)
+                         if block_key(plan[j]) == current_block and j not in done_before]
+                probed = False
+                if any(rr["condition"] == "B" for rr in block) and not sandbox_state["checked"]:
+                    ensure_sandbox()  # its cost counts before the block is reserved
+                    save()
+                    probed = True
+                will_run = [rr for rr in block if not (rr["condition"] == "B" and (
+                    sandbox_state["blocked"] or sandbox_state["not_evaluable"]))]
+                reserve = 0.0 if args.gateway else block_reserve_usd(will_run, cost_samples, prior_costs)
+                if spent >= budget or spent + reserve > budget:  # never START a block the budget cannot finish
+                    m["stopped_by_budget"] = True
+                    m["budget_stop"] = {"run_id": rid, "spent_usd": round(spent, 6),
+                                        "reserve_usd": round(reserve, 6), "budget_usd": budget}
+                    tally_rest(idx)
+                    if probed and spent >= budget:
+                        print("budget reached after the sandbox probe; stopping cleanly", flush=True)
+                    elif spent >= budget:
+                        print(f"budget reached (spent USD {spent:.4f} of {budget:.2f}); stopping cleanly", flush=True)
+                    else:
+                        print(f"budget reached (spent USD {spent:.4f} + USD {reserve:.4f} reserved for the next "
+                              f"block > {budget:.2f}); stopping cleanly at a block boundary", flush=True)
+                    break
+            why = low_disk([out, workdir_mod.base_dir()])
+            if why:  # never START a run on a drive that is filling up; --resume runs the rest
+                m["stop"] = {"reason": "disk_low", "scope": None, "after_runs": None, "run_id": rid, "error": why}
+                tally_rest(idx, "not_run_disk")
+                print(f"too little free space before {rid}: {why}; stopping. Free space, then continue with "
+                      "--resume", file=sys.stderr, flush=True)
                 break
             if r["condition"] == "B":
                 if not sandbox_state["checked"]:
@@ -1392,44 +2127,93 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
                     save()
                 if sandbox_state["blocked"]:
                     counts["not_run_sandbox"] += 1
+                    record_not_run(r, "sandbox_probe_failed")
                     continue
                 if sandbox_state["not_evaluable"]:
                     counts["not_run_probe_not_evaluable"] += 1
+                    record_not_run(r, "sandbox_probe_not_evaluable")
                     continue
-                if spent >= budget:  # the probe may have used the rest
-                    m["stopped_by_budget"] = True
-                    tally_rest(idx)
-                    print("budget reached after the sandbox probe; stopping cleanly", flush=True)
-                    break
 
             # no cap on a gateway: Claude Code would cut the call at its own price estimate (error_max_budget_usd)
             per_call = None if per_call_cap is None or args.gateway else min(budget - spent, per_call_cap)
             cond = cond_mod.get(r["condition"])
             disallowed = disallowed_of(r, bool(args.gateway))
-            argv = argv_of(session, out, r, per_call, disallowed)
+            wd = workdir_mod.new_workdir()  # the run's own folder; each attempt starts it empty again
+            run_files = session.run_files(wd, out)  # its sandbox settings and MCP config, naming that folder
+            argv = argv_of(session, out, r, per_call, disallowed, run_files)
             env = session.child_env(r["condition"])
             if args.dry_run:
                 env["FAKE_SEED"] = rid
             earlier = retire_earlier_attempt(tp) if args.resume else None  # its money was booked before the loop
-            started = utcnow()
-            outcome, retries = execute_with_retries(argv, r["prompt"], env, tp, cond, r["model"],
-                                                    timeout_s=WALL_TIMEOUT_S, disallowed=disallowed)
+
+            def charge(outcome_: Outcome, per_call=per_call, tp=tp, r=r) -> tuple[float, dict | None]:
+                """(cost, estimate) of one attempt. No result event (a timeout, a run cut short): with --per-call-usd
+                the cap is charged, as the most the run can have cost; without a cap the estimate from the usage events
+                of the transcript and the pinned price table (`cost_estimated`; never through a gateway, where nothing
+                counts in USD). Nothing if the run was killed before init, when no API request can have been sent yet
+                (init precedes the first request)."""
+                if outcome_.result is not None:
+                    return outcome_.cost_usd or 0.0, None
+                if outcome_.spawn_failed or (outcome_.init_aborted and not outcome_.init_seen):
+                    return 0.0, None
+                if per_call is not None:
+                    return per_call, None
+                est = None if args.gateway else pricing.estimate_cost_of_transcript(tp, r["model"])
+                return (est["usd"] if est is not None else 0.0), est
+
+            init_retries: list[dict] = []  # the attempts that failed the init check and were tried again
+            try:
+                private = {"bwrap": session.bwrap} if session.bwrap else {}
+                for attempt_no in range(1, INIT_ATTEMPTS + 1):
+                    warmup = warm_mcp(session, env) if cond.uses_mcp else None
+                    if warmup is not None and not warmup["ok"]:
+                        print(f"MCP warm-up before {rid}: {warmup['attempts'][-1]}", file=sys.stderr, flush=True)
+                    started = utcnow()
+                    listing_mismatch = warm_up_mismatch(warmup)
+                    if listing_mismatch:  # the server does not serve the golden tools: claude is not started
+                        outcome, retries = Outcome(
+                            events=[], init=None, mismatches=listing_mismatch, result=None, exit_code=None, wall_s=0.0,
+                            stderr_tail="", timed_out=False, init_aborted=True, init_seen=False,
+                            workdir_error="claude not started: the MCP warm-up listing differs from the golden one"), []
+                    else:
+                        outcome, retries = execute_with_retries(argv, r["prompt"], env, tp, cond, r["model"],
+                                                                timeout_s=wall_timeout_of(r), disallowed=disallowed,
+                                                                workdir=wd, **private)
+                    if not outcome.init_aborted or attempt_no == INIT_ATTEMPTS:
+                        break
+                    # init comes before the first API request: the attempt is kept aside and the same run starts again
+                    a_cost, a_estimate = charge(outcome)
+                    book(a_cost)
+                    kept = keep_init_attempt(tp, session.record({
+                        "run_id": rid, "model": r["model"], "condition": r["condition"], "effort": effort,
+                        "task_id": tid, "k": r["k"], "outcome": "init_abort", "init_retry": attempt_no,
+                        "init_mismatches": outcome.mismatches, "init_seen": outcome.init_seen,
+                        "reported_model": (outcome.init or {}).get("model"), "exit_code": outcome.exit_code,
+                        "wall_time_s": round(outcome.wall_s, 3), "stderr_tail": outcome.stderr_tail,
+                        "started_utc": started, "ended_utc": utcnow(), "retries": retries,
+                        "cost_usd": a_cost, "cost_unknown": outcome.result is None,
+                        "cost_estimated": a_estimate is not None, "cost_estimate": a_estimate,
+                        "cell_aborted": False, "workdir_archive": outcome.workdir,
+                        "workdir_error": outcome.workdir_error, "mcp_warmup": warmup, "plan_id": plan_obj.plan_id,
+                        "prompt_sha256": r["prompt_sha256"], "system_prompt_sha256": r["system_prompt_sha256"],
+                    }, out))
+                    init_retries.append({"attempt": attempt_no, "at": started, "mismatches": outcome.mismatches,
+                                         "kept_as": kept, "cost_usd": a_cost})
+                    print(f"init mismatch for {rid} (attempt {attempt_no} of {INIT_ATTEMPTS}): "
+                          f"{'; '.join(outcome.mismatches)}; starting it again", file=sys.stderr, flush=True)
+            finally:
+                shutil.rmtree(run_files["dir"], ignore_errors=True)
+                shutil.rmtree(wd, ignore_errors=True)  # archived by `execute`; gone unless a stand-in ran instead
 
             flags: list[str] = []
             details: dict = {}
             reported = (outcome.init or {}).get("model")
 
             cost_unknown = outcome.result is None
-            # No result event: charge the per-call cap if there is one (else nothing is known and 0 is booked; the
-            # run carries `cost_unknown`), and nothing if the run was killed before init, when no API request can
-            # have been sent yet (init precedes the first request).
-            if not cost_unknown:
-                cost = outcome.cost_usd
-            elif outcome.spawn_failed or (outcome.init_aborted and not outcome.init_seen):
-                cost = 0.0
-            else:
-                cost = per_call or 0.0
+            cost, estimate = charge(outcome)
             book(cost)
+            if not args.gateway and not outcome.init_aborted:  # what the next blocks' reserve is estimated from
+                cost_samples.setdefault((r["model"], r["condition"]), []).append(cost)
             aborted_aside = None
             if cost_unknown:
                 flags.append("cost_unknown")
@@ -1437,12 +2221,15 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
             elif outcome.result.get("is_error"):
                 flags.append("result_is_error")
             if outcome.init_aborted:
-                if tp.exists():  # a partial transcript is not an answer: keep it aside, the scorer does not read it
-                    aborted_aside = next_attempt_path(tp)[1]
+                # a partial transcript is not an answer: keep it aside, the scorer does not read it. The copy of the
+                # sidecar beside it is written also when claude was not started (no transcript)
+                aborted_aside = next_attempt_path(tp)[1]
+                if tp.exists():
                     tp.replace(aborted_aside)
                 aborted[cell] = "; ".join(outcome.mismatches)
                 counts["aborted"] += 1
-                print(f"ABORT CELL {r['model']}/{r['condition']}/{effort}: {aborted[cell]}",
+                print(f"STOP: {rid} failed its init check {INIT_ATTEMPTS} times ({r['model']}/{r['condition']}/"
+                      f"{effort}: {aborted[cell]}); the invocation stops, --resume continues in the plan order",
                       file=sys.stderr, flush=True)
             else:
                 f2, details = compute_flags(r["condition"], outcome.events, outcome.result)
@@ -1451,10 +2238,15 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
                 if "rate_limited" not in f2:
                     if cost_unknown or is_api_error(outcome.result):
                         failed_runs += 1
-                        errors_in_a_row += 1
+                        # only an API error counts toward the consecutive stop; a run without a result event (a
+                        # timeout) is an outcome of the model and neither counts nor resets the count
+                        if not cost_unknown:
+                            errors_in_a_row += 1
                     else:
                         answered_runs += 1
                         errors_in_a_row = 0
+            if warmup is not None and not warmup.get("ok"):  # listed with the flagged runs of the manifest
+                flags.append("mcp_warmup_failed")
 
             meta = {
                 "run_id": rid, "model": r["model"], "condition": r["condition"], "effort": effort, "task_id": tid,
@@ -1464,15 +2256,30 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
                 "env_var_names": env_names,
                 "sandbox_method": (m["sandbox"]["method"] if r["condition"] == "B" else "n/a"),
                 "retries": retries, "earlier_attempt": earlier, "disallowed_tools": disallowed,
-                "max_turns": r["max_turns"],
+                "max_turns": r["max_turns"], "wall_timeout_s": wall_timeout_of(r),
                 "flags": flags, "flag_details": details, "init_mismatches": outcome.mismatches,
                 "reported_model": reported, "cost_usd": cost, "cost_unknown": cost_unknown,
+                "cost_estimated": estimate is not None, "cost_estimate": estimate,
                 "timed_out": outcome.timed_out, "cell_aborted": outcome.init_aborted,
                 "claude_version": session.claude_version, "started_utc": started,
                 "plan_id": plan_obj.plan_id, "prompt_sha256": r["prompt_sha256"],
                 "system_prompt_sha256": r["system_prompt_sha256"],
                 "artifacts": outcome.artifacts,
                 "image_sha_match": image_sha_match((outcome.result or {}).get("structured_output"), outcome.artifacts),
+                # Study 2 harness: the named outcome (H-0c), the archive of the working folder (H-0g) and the sandbox
+                # settings this run got (its folder filled in)
+                "outcome": outcome_of(outcome),
+                "workdir_archive": outcome.workdir, "workdir_error": outcome.workdir_error,
+                "private_tmp": bool(session.bwrap),
+                "sandbox_settings_run_sha256": run_files["settings_sha256"] if cond.uses_settings else None,
+                "mcp_warmup": warmup,
+                # the attempts that failed the init check and were started again (`<stem>.attempt<N>.*`)
+                "init_retries": init_retries,
+                # what the API reported and what reached the model (tsbench.run.verify checks them)
+                "ended_utc": utcnow(), "api_models": api_models_of(outcome.events),
+                **effort_fields(effort, bool(args.gateway), plan_mod.effort_used_of(r)),
+                "sampling": {"temperature": None, "top_p": None, "note": SAMPLING_NOTE},
+                "thinking_observed": thinking_observed(outcome.events),
             }
             write_json_atomic(meta_path(tp), session.record(meta, out))
             if aborted_aside is not None:  # the charge stays beside the set-aside transcript
@@ -1485,8 +2292,15 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
             views[rid] = manifest_view(meta)
             save()
             n = counts["done"] + counts["rate_limited"] + counts["aborted"] + counts["skipped"]
-            print(f"[{n}/{planned}] {rid} cost={cost:.4f} spent={spent:.4f}"
-                  + (f" flags={','.join(flags)}" if flags else ""), flush=True)
+            money = GATEWAY_COST_TEXT if args.gateway else f"cost={cost:.4f} spent={spent:.4f}"
+            print(f"[{n}/{planned}] {rid} {money}" + (f" flags={','.join(flags)}" if flags else ""), flush=True)
+
+            if outcome.init_aborted:  # every attempt failed its init check: stop the whole invocation
+                m["stop"] = {"reason": "init_abort", "scope": None, "after_runs": INIT_ATTEMPTS, "run_id": rid,
+                             "error": "; ".join(outcome.mismatches)[:500]}
+                tally_rest(idx + 1, "not_run_init_abort")
+                save()
+                break
 
             # The quota: the gateway says it is used up, or `stop_after` runs in a row ended in HTTP 429
             in_a_row = in_a_row + 1 if "rate_limited" in flags else 0
@@ -1506,7 +2320,7 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
                 m["stop"] = {"reason": "api_errors", "scope": None, "after_runs": errors_in_a_row, "run_id": rid}
                 tally_rest(idx + 1, "not_run_api_errors")
                 save()
-                print(f"{errors_in_a_row} run(s) in a row ended in an API error or without a result ({rid}); "
+                print(f"{errors_in_a_row} run(s) in a row ended in an API error ({rid}); "
                       "stopping. Check the token, the model id and the gateway, then continue with --resume",
                       file=sys.stderr, flush=True)
                 break
@@ -1514,12 +2328,18 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
         interrupted = True
         m["interrupted"] = True
         print("interrupted; manifest written", file=sys.stderr, flush=True)
-    except BaseException:
-        crashed = True  # the manifest says `finished: false`; the exception goes on
+    except BaseException as e:
+        crashed = True  # the manifest says `finished: false` and why in `stop`; the exception goes on
+        m["stop"] = {"reason": "crash", "scope": None, "after_runs": None, "run_id": rid,
+                     "error": f"{type(e).__name__}: {e}"[:500]}
         raise
     finally:
         m["finished"] = not (interrupted or crashed)
         try:
+            try:
+                m["reruns"] = rerun_counts(out, plan)
+            except OSError as e:  # never lose the final manifest to this count
+                print(f"could not count the reruns: {e}", file=sys.stderr, flush=True)
             save()
             inputs_mod.write_readme(out, given=given, plan_obj=plan_obj, sealed=sealed_split,
                                     manifest=session.record(m, out))
@@ -1528,13 +2348,20 @@ def _run(args, session: Session, out: pathlib.Path, plan_obj, ts_version, drift,
                 raise
             print(f"could not write the final manifest or README: {e}", file=sys.stderr, flush=True)
 
+    lists = manifest_lists(plan, views)
+    print(f"outcomes: {', '.join(f'{k}={v}' for k, v in lists['outcomes'].items()) or 'none'}; sidecars "
+          f"{lists['sidecars']} of {planned} planned runs", flush=True)
+    for row in lists["runs_without_result"]:
+        print(f"  without result: {row['run_id']} ({row['outcome']})", flush=True)
     print(f"done={counts['done']} rate_limited={counts['rate_limited']} skipped={counts['skipped']} "
           f"aborted={counts['aborted']} "
           f"not_run_sandbox={counts['not_run_sandbox']} "
           f"not_run_probe_not_evaluable={counts['not_run_probe_not_evaluable']} "
           f"not_run_budget={counts['not_run_budget']} not_run_quota={counts['not_run_quota']} "
           + (f"not_run_api_errors={counts['not_run_api_errors']} " if "not_run_api_errors" in counts else "")
-          + f"planned={planned} cost=USD {spent:.4f} manifest={manifest_path}", flush=True)
+          + (f"not_run_init_abort={counts['not_run_init_abort']} " if "not_run_init_abort" in counts else "")
+          + f"planned={planned} {GATEWAY_COST_TEXT if args.gateway else f'cost=USD {spent:.4f}'} "
+          + f"manifest={manifest_path}", flush=True)
     if interrupted:
         return 130
     if aborted:  # the cells this invocation aborted (the manifest also lists those of earlier invocations)

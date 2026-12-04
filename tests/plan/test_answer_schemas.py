@@ -236,13 +236,15 @@ def mix4():
 
 
 def test_schema_registry_has_all_four_with_pinned_hashes():
-    assert sorted(conditions.ANSWER_SCHEMAS) == ["batch", "curve", "diagram", "fit", "pairing"]
+    # Study 2 adds the three answer forms of task set v3
+    assert sorted(conditions.ANSWER_SCHEMAS) == ["batch", "curve", "diagram", "fit", "fit_v3", "interval_v3",
+                                                 "pairing", "series_v3"]
     for name in ("batch", "pairing", "diagram"):
         sch = conditions.get_answer_schema(name)
         assert sch.sha256 == hashlib.sha256(sch.compact.encode()).hexdigest() and " " not in sch.compact
         schema_path = REPO_ROOT / f"src/tsbench/data/schemas/{name}.schema.json"
         assert json.loads(sch.compact) == json.loads(schema_path.read_text(encoding="utf-8"))
-    assert len({s.sha256 for s in conditions.ANSWER_SCHEMAS.values()}) == 5
+    assert len({s.sha256 for s in conditions.ANSWER_SCHEMAS.values()}) == 8
     assert set(P.ANSWER_FORMATS) == set(conditions.ANSWER_SCHEMAS)
     plan = P.build_plan(mix4(), spec(), created_utc=FIXED_TIME)
     assert plan.header["pins"]["answer_schemas"] == {n: s.sha256 for n, s in conditions.ANSWER_SCHEMAS.items()}
@@ -304,6 +306,18 @@ def test_dry_run_scores_batch_and_pairing_rows_with_a_mix_of_right_wrong_and_unp
 
 
 TOOLS_SENTENCE = "If tools are available in this session, you may use them."
+
+
+@pytest.mark.parametrize("schema", ["fit_v3", "interval_v3", "series_v3"])
+def test_every_v3_schema_has_its_system_prompt_naming_its_answer(schema):
+    """The three v3 prompts exist (the strict xfail that held their place is gone) and end with their own answer
+    form."""
+    rel = P.system_prompt_for("prompts/neutral.txt", schema)
+    assert rel == f"prompts/neutral_{schema}.txt"
+    last = (REPO_ROOT / "src/tsbench/data" / rel).read_text(encoding="utf-8").strip().splitlines()[-1]
+    key = {"fit_v3": '"Dq": <number, "undetermined" or null>', "interval_v3": '"Dq": <interval, "undetermined"',
+           "series_v3": '{"members": ['}[schema]
+    assert key in last and '"undetermined"' in last
 
 
 def test_every_system_prompt_offers_tools_in_the_same_neutral_sentence():

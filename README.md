@@ -26,7 +26,7 @@ flowchart LR
   P["<b>tsbench plan build</b><br/>→ plan.jsonl<br/>(plan.sealed.json if confirmatory)"]
   R["<b>tsbench run --plan … --out RUNS</b><br/>→ RUNS/&lt;model&gt;/&lt;condition&gt;/&lt;effort&gt;/&lt;task&gt;-k&lt;i&gt;.jsonl<br/>RUNS/inputs/ · README.md · MANIFEST.json"]
   S["<b>tsbench score --runs RUNS</b><br/>→ RUNS/scores.csv · rates.csv"]
-  M["<b>tsbench metrics</b> · <b>tsbench stats hypotheses</b><br/>→ RUNS/metrics/*.csv · hypotheses.json"]
+  M["<b>tsbench metrics</b> · <b>tsbench stats families</b><br/>→ RUNS/metrics/*.csv · families.json"]
   F["<b>tsbench figures all --runs RUNS --out FIGS</b><br/>→ accuracy_by_model … code_listing<br/>(.pdf .svg .png .tif + .source.csv + .json)"]
   H["<b>tsbench report …</b><br/>views · gallery · comparison · dashboard · literature · coverage<br/>→ self-contained HTML pages"]
   T --> P
@@ -56,7 +56,7 @@ What each step guarantees:
 ## Quick start (no key, no cost)
 
 ```bash
-uv sync --extra test
+uv sync --extra test --extra lint
 uv run tsbench tasks verify                      # counts and hashes of the task set
 bash tools/ci/e2e_dry.sh                         # the whole pipeline with the fake claude (pilot tasks) → build/ci/e2e/
 tools/render_mock.sh                             # a demo run set made with the fake claude, every figure and page → mock-site/

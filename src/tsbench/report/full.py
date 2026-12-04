@@ -598,6 +598,19 @@ def _prereg_toc(blocks: list[dict]) -> list[tuple[int, str, str]]:
     return out
 
 
+def _families_toc(blocks: list[dict]) -> list[tuple[int, str, str]]:
+    """The entries of the Study 2 analysis (families.json): its section and per block its family tables."""
+    if not blocks:
+        return []
+    out = [(2, section_id("models", PREREG), PREREG)]
+    for i, b in enumerate(blocks, 1):
+        sfx, of = ("", "") if i == 1 else (f"-{i}", f" · {b['set']}")
+        out += [(4, f"tbl-fam-{f['key']}{sfx}", f"Primary family: {f['title']}{of}") for f in b["families"]]
+        out += [(4, f"tbl-fam-secondary{sfx}", f"Secondary tests{of}"), (4, f"tbl-fam-errors{sfx}",
+                                                                          f"Descriptive{of}")]
+    return out
+
+
 def _sub_entries(tab: str, section: str, blocks: list[dict], c: dict | None,
                  gal: dict | None) -> list[tuple[int, str, str]]:
     """The sub-sections and rows of a section that the table of contents lists."""
@@ -672,9 +685,10 @@ def context(run_sets, out: pathlib.Path, title: str | None = None, coverage=None
     builders |= _all_models_figures(benches, compare) if compare is not None else _models_figures(views[0]["bench"])
     figs = _draw(builders, placement)
     task_blocks = _task_blocks(views)
-    tests = prereg.hypotheses(run_sets) if confirmatory else []
+    fams = prereg.families(run_sets)
+    tests = prereg.hypotheses(run_sets) if confirmatory and not fams else []
     toc = {tab: _tab_toc(tab, figs, task_blocks, checks, gal, placement, multi) for tab, _ in TABS}
-    toc["models"] = _prereg_toc(tests) + toc["models"]
+    toc["models"] = (_families_toc(fams) if fams else _prereg_toc(tests)) + toc["models"]
     header = {**_page_header([v["bench"]["header"] for v in views]), "split": split,
               "preregistration": doi if confirmatory else None}
     task_ids = set().union(*(v["task_ids"] for v in views))
@@ -684,7 +698,7 @@ def context(run_sets, out: pathlib.Path, title: str | None = None, coverage=None
     return {"title": title or "TS-MCP benchmark report", "header": header, "bench": views[0]["bench"],
             "views": views, "multi": multi, "compare": compare, "compare_conds": header["conds"],
             "task_blocks": task_blocks, "systems": _systems(views),
-            "hypotheses": tests, "PREREG": PREREG,
+            "hypotheses": tests, "families": fams, "PREREG": PREREG,
             "checks": checks, "platform": plat, "method": meth, "gal": gal, "figs": figs,
             "solution_paths": [{**sp, "hid": pfx[v["model"]] + sp["id"], "model": v["model"]}
                                for v in views for sp in v["bench"]["solution_paths"]],

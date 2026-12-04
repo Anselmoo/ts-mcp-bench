@@ -139,13 +139,15 @@ def test_the_match_of_two_numbers(x, v, want):
 
 
 def test_the_relation_to_a_fitted_zero_has_no_relative_difference():
-    assert provenance._fit_relation("Dq", 5.0, [{"Dq": 0.0}]) == ("changed", 0.0, None)
-    assert provenance._fit_relation("Dq", 0.0, [{"Dq": 0.0}]) == ("copied", 0.0, None)
+    # (relation, last fit value, relative difference, fit source); a fit without `Dq_source` counts as fitted
+    assert provenance._fit_relation("Dq", 5.0, [{"Dq": 0.0}]) == ("changed", 0.0, None, "fitted")
+    assert provenance._fit_relation("Dq", 0.0, [{"Dq": 0.0}]) == ("copied", 0.0, None, "fitted")
 
 
 def test_a_copied_value_may_match_an_earlier_fit():
-    assert provenance._fit_relation("B", 700.0, [{"B": 700.0}, {"Dq": 1.0}, {"B": 800.0}]) == ("copied", 800.0, 0.125)
-    assert provenance._fit_relation("C", 700.0, [{"B": 700.0}]) == ("no_fit", None, None)
+    got = provenance._fit_relation("B", 700.0, [{"B": 700.0}, {"Dq": 1.0}, {"B": 800.0}])
+    assert got == ("copied", 800.0, 0.125, "fitted")
+    assert provenance._fit_relation("C", 700.0, [{"B": 700.0}]) == ("no_fit", None, None, "")
 
 
 def test_the_source_prefers_the_last_step_that_ran_a_script():
@@ -177,7 +179,10 @@ def test_fits_read_only_the_fit_tool_and_go_on_after_a_bad_result(tmp_path):
         *_fit("g", "ts_fit_spectrum", json.dumps({"result": {"fitted_C": 3.5}, "fitted_B": 9})),
         *_fit("h", fit, json.dumps({"result": {"fitted_Dq": "x"}})),
         *_fit("i", fit, good)])
-    assert provenance.fits(read_transcript(path)) == [{"B": 2.0}, {"C": 3.5}, {"Dq": 1.0}]
+    # Study 2: every fit names the source of each value (2.0.0 results have none: `fitted`)
+    assert provenance.fits(read_transcript(path)) == [{"B": 2.0, "sources": {"B": "fitted"}},
+                                                      {"C": 3.5, "sources": {"C": "fitted"}},
+                                                      {"Dq": 1.0, "sources": {"Dq": "fitted"}}]
 
 
 def test_every_field_of_a_number_row(tmp_path):
@@ -186,10 +191,10 @@ def test_every_field_of_a_number_row(tmp_path):
     rows = provenance.numbers_of(path, read_transcript(path), TASKS["P-numerical-01"])
     assert rows[0] == {"path": "Dq", "value": 2044.0, "source": "tool", "source_step": 0, "source_tool": "Bash",
                        "n_linked_steps": 1, "weak": False, "traced": True, "in_prompt": False, "fit_value": None,
-                       "fit_relation": "", "fit_rel_diff": None}
+                       "fit_relation": "", "fit_rel_diff": None, "fit_source": ""}
     assert rows[2] == {"path": "C", "value": 3100.0, "source": "none", "source_step": None, "source_tool": "",
                        "n_linked_steps": 0, "weak": False, "traced": False, "in_prompt": False, "fit_value": None,
-                       "fit_relation": "", "fit_rel_diff": None}
+                       "fit_relation": "", "fit_rel_diff": None, "fit_source": ""}
 
 
 def test_a_path_that_is_no_parameter_has_no_traced_flag(monkeypatch):
@@ -198,7 +203,7 @@ def test_a_path_that_is_no_parameter_has_no_traced_flag(monkeypatch):
     assert provenance.numbers_of("m/B/medium/x-k1.jsonl", cast(Transcript, None), None) == [
         {"path": "points[0].e_over_b", "value": 1.5, "source": "none", "source_step": None, "source_tool": "",
          "n_linked_steps": 0, "weak": False, "traced": None, "in_prompt": False, "fit_value": None,
-         "fit_relation": "", "fit_rel_diff": None}]
+         "fit_relation": "", "fit_rel_diff": None, "fit_source": ""}]
 
 
 def test_a_small_integer_a_step_printed_is_weak(tmp_path):
