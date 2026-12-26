@@ -124,7 +124,9 @@ def test_tools_expected_per_condition_is_the_contract():
     assert P.tools_expected("A") == {"tools": [], "mcp_servers": []}
     assert P.tools_expected("B") == {"tools": ["Bash"], "mcp_servers": []}
     assert P.tools_expected("C") == {"mcp_prefix": conditions.MCP_TOOL_PREFIX,
-                                     "mcp_servers": [conditions.MCP_SERVER_NAME]}
+                                     "mcp_servers": [conditions.MCP_SERVER_NAME],
+                                     "mcp_tools": conditions.golden_tool_names(),
+                                     "golden_sha256": conditions.GOLDEN_TOOLS_SHA256}
     with pytest.raises(P.PlanError):
         P.tools_expected("Z")
 
@@ -311,7 +313,9 @@ def test_gateway_model_ids_need_the_gateway_flag():
 
 
 def test_a_text_only_gateway_model_has_the_image_tools_blocked_in_c():
-    plan = build(models=["qwen3.8-27b"], gateway=True, conditions=["A", "C"])
+    s = spec(models=["qwen3-coder-next"], gateway=True, conditions=["A", "C"])
+    plan = P.build_plan(load("pilot")[: s["limit"]], s, pins=P.live_pins(None), created_utc=FIXED,
+                        gateway_models={"sha256": "0" * 64, "inputs": {"qwen3-coder-next": ["text"]}})
     by_cond = {r["condition"]: r for r in plan.runs}
     blocked = list(conditions.IMAGE_TOOLS)
     assert by_cond["C"]["disallowed_tools"] == blocked and by_cond["A"]["disallowed_tools"] == []

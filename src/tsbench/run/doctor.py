@@ -6,9 +6,9 @@
 Environment variables are checked by NAME only; a value is never printed. The key file (TSBENCH_KEY_FILE) is checked
 with a stat only, never read. The doctor makes no model call and installs nothing. With `--probe` (and an explicit
 --out) the sandbox check runs the paid probe (one small call, USD <= 0.10) unless a passing record for this claude
-version and these sandbox settings is already in --out; the B stack is only validated, never created. With
-`--gateway --probe` give `--model` (a model the gateway serves). A probe that ended in an API error is a WARN (not
-evaluable), not a FAIL.
+version and these sandbox settings is already in --out; the B stack is only validated, never created. The probe model
+is the runner's (`runner.probe_model_for`: Haiku direct, the first gateway probe model with `--gateway`) unless
+`--model` names another. A probe that ended in an API error is a WARN (not evaluable), not a FAIL.
 
 Exit code: 0 if no check is FAIL, 1 otherwise.
 """
@@ -20,15 +20,15 @@ import importlib.metadata
 import os
 import pathlib
 
+from tsbench import conditions
 from tsbench.conditions import b_stack, sandbox
-from tsbench.core import keys
+from tsbench.core import keys, versions
 from tsbench.core.util import claude_version
 from tsbench.run import runner, sandbox_probe
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
-EXPECTED_FILE = REPO_ROOT / "tools" / "expected-versions.txt"
-REQUIRED_TOOLS = ("ts_fit_spectrum", "ts_terms_table_data", "ts_supported_configs")
+EXPECTED_FILE = versions.EXPECTED_FILE
 MCP_TIMEOUT_S = 60
 GWDG_NAMES = ("GWDG_API_KEY", "GWDG_AI_API_KEY")
 
@@ -36,29 +36,18 @@ Row = tuple[str, str, str]  # status, check, detail
 
 
 # ---------------------------------------------------------------- helpers
-def parse_expected(text: str) -> dict[str, str]:
-    """`key value   # comment` lines -> {key: value}."""
-    out: dict[str, str] = {}
-    for line in text.splitlines():
-        parts = line.split("#", 1)[0].split()
-        if len(parts) >= 2:
-            out[parts[0]] = parts[1]
-    return out
+parse_expected = versions.parse_expected  # the lock file reader lives in tsbench.core.versions (the runner uses it)
 
 
 def load_expected(path: pathlib.Path = EXPECTED_FILE) -> dict[str, str]:
-    try:
-        return parse_expected(path.read_text(encoding="utf-8"))
-    except OSError:
-        return {}
+    return versions.load_expected(path)
 
 
 def claude_version_string(env=None) -> str | None:
-    """Same string the runner records (`claude --version`, stripped); None if unavailable."""
-    import shutil
-
+    """Same string the runner records (`claude --version`, stripped) of the claude the harness uses
+    (`$TSBENCH_CLAUDE`, else `claude` on the PATH); None if unavailable."""
     env = os.environ if env is None else env
-    real = shutil.which("claude", path=env.get("PATH"))
+    real = versions.claude_binary(env)
     if not real:
         return None
     return claude_version(real, env=env)
@@ -116,12 +105,17 @@ def check_versions(env, expected: dict[str, str]) -> list[Row]:
 
     cv = claude_version_string(env)
     want_cv = expected.get("claude")
+    binary = versions.claude_binary(env)
     if cv is None:
         rows.append(("WARN", "claude CLI", "not found on PATH (real runs need it; --dry-run does not)"))
-    elif want_cv and cv.split()[0] != want_cv:
-        rows.append(("WARN", "claude CLI", f"{cv}; differs from expected {want_cv} (tools/expected-versions.txt)"))
+        return rows
+    drift = versions.claude_drift(cv, binary, expected)
+    if drift:  # H-0b: the CLI is frozen; any drift from tools/expected-versions.txt is a FAIL
+        rows.append(("FAIL", "claude CLI", f"{cv}; " + "; ".join(drift) + " (tools/expected-versions.txt)"))
     else:
-        rows.append(("OK", "claude CLI", f"{cv} (expected {want_cv or 'unset'})"))
+        sha = expected.get("claude_sha256")
+        rows.append(("OK", "claude CLI", f"{cv} (expected {want_cv or 'unset'}"
+                     + (f", binary sha256 {sha[:12]}" if sha else "") + ")"))
     return rows
 
 
@@ -137,13 +131,51 @@ async def _handshake(command: str, args: list[str], errlog) -> list[str]:
             return sorted(t.name for t in listed.tools)
 
 
-def list_server_tools(command: str, args: list[str], timeout_s: float = MCP_TIMEOUT_S) -> list[str]:
-    """Start the MCP server over stdio, initialize, list_tools. Raises on failure or timeout."""
+# H-C3: one ts_fit_spectrum call on a fixed d3 input (two spin-allowed bands, C not determined by them). Every field of
+# PROVENANCE_FIELDS must be in the result, every entry of `minima` must carry `lowest_rmse`, and C_source must be
+# "default" (2.1.0 returns Dq 1740.0 / B 728.57 with Dq_source = B_source = "fitted" for this input).
+FIT_PROBE_ARGS = {"d_count": 3, "observed_peaks_cm1": [17400.0, 24600.0]}
+PROVENANCE_FIELDS = ("Dq_source", "B_source", "C_source", "Dq_estimator", "Dq_nu1", "assumptions", "warnings",
+                     "minima", "band_assignments")
+
+
+async def _inspect(command: str, args: list[str], errlog, fit_args: dict | None) -> dict:
+    """One server session: serverInfo, the tools in the shape of the golden file, and one ts_fit_spectrum result."""
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    params = StdioServerParameters(command=command, args=args)
+    async with stdio_client(params, errlog=errlog) as (read, write):
+        async with ClientSession(read, write) as session:
+            init = await session.initialize()
+            listed = await session.list_tools()
+            out: dict = {
+                "server": init.serverInfo.name, "version": init.serverInfo.version,
+                "tools": {t.name: {"props": sorted((t.inputSchema or {}).get("properties", {})),
+                                   "input_schema": t.inputSchema,
+                                   "out_props": sorted((t.outputSchema or {}).get("properties") or {}),
+                                   "out_schema": t.outputSchema} for t in listed.tools},
+                "fit": None, "fit_error": None,
+            }
+            if fit_args is not None:
+                res = await session.call_tool("ts_fit_spectrum", fit_args)
+                body = res.structuredContent or {}
+                body = body.get("result", body) if isinstance(body, dict) else {}
+                if res.isError or not isinstance(body, dict):
+                    out["fit_error"] = "the tool returned isError" if res.isError else "no structured result"
+                else:
+                    out["fit"] = body
+            return out
+
+
+def _with_errlog(make_coro, timeout_s: float):
+    """Run `make_coro(errlog)` with the server's stderr in a temp file; on failure its last 300 characters become a
+    note of the exception."""
     import tempfile
 
     with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as errlog:  # the server's banner goes here
         try:
-            return asyncio.run(asyncio.wait_for(_handshake(command, args, errlog), timeout=timeout_s))
+            return asyncio.run(asyncio.wait_for(make_coro(errlog), timeout=timeout_s))
         except BaseException as e:
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
                 raise
@@ -154,33 +186,93 @@ def list_server_tools(command: str, args: list[str], timeout_s: float = MCP_TIME
             raise
 
 
+def list_server_tools(command: str, args: list[str], timeout_s: float = MCP_TIMEOUT_S) -> list[str]:
+    """Start the MCP server over stdio, initialize, list_tools. Raises on failure or timeout."""
+    return _with_errlog(lambda errlog: _handshake(command, args, errlog), timeout_s)
+
+
+def inspect_server(command: str, args: list[str], timeout_s: float = MCP_TIMEOUT_S,
+                   fit_args: dict | None = None) -> dict:
+    """`_inspect` with a timeout: {server, version, tools, fit, fit_error}. Raises on failure or timeout."""
+    return _with_errlog(lambda errlog: _inspect(command, args, errlog, fit_args), timeout_s)
+
+
+def provenance_problems(fit: dict) -> list[str]:
+    """What is wrong with the provenance fields of the ts_fit_spectrum result of FIT_PROBE_ARGS (H-C3)."""
+    problems = [f"{f} missing" for f in PROVENANCE_FIELDS if f not in fit]
+    minima = fit.get("minima")
+    if isinstance(minima, list) and (not minima or any(not isinstance(m, dict) or "lowest_rmse" not in m
+                                                       for m in minima)):
+        problems.append("an entry of minima has no lowest_rmse")
+    if "C_source" in fit and fit["C_source"] != "default":
+        problems.append(f"C_source {fit['C_source']!r}, expected 'default'")
+    for f in ("Dq_source", "B_source"):
+        if f in fit and fit[f] != "fitted":
+            problems.append(f"{f} {fit[f]!r}, expected 'fitted'")
+    return problems
+
+
 def check_mcp(timeout_s: float = MCP_TIMEOUT_S) -> list[Row]:
+    """H-C1 (serverInfo is tanabesugano of the pinned version), H-C2 (the tools equal the golden file
+    data/conditions/ts-tools-2.1.0.json: names, then every recorded field and the listing sha256) and H-C3 (the
+    provenance fields of one ts_fit_spectrum call). Every drift is a FAIL."""
     command = runner.find_mcp_command(REPO_ROOT)
     if command is None:
         return [("FAIL", "MCP server", "tanabesugano-mcp not found in <repo>/.venv/bin or next to this Python")]
-    try:
-        cfg = runner.render_ts_json(command)["mcpServers"]["tanabesugano"]
-        args = list(cfg.get("args", []))
-        command = cfg["command"]
-    except (OSError, ValueError, KeyError) as e:
-        return [("FAIL", "ts.json", f"cannot render: {type(e).__name__}: {e}")]
-    rows: list[Row] = [("OK", "ts.json", f"rendered, command {command}")]
-    try:
-        names = list_server_tools(command, args, timeout_s)
-    except TimeoutError:
-        rows.append(("FAIL", "MCP handshake", f"no answer within {timeout_s:g} s"))
-        return rows
-    except BaseException as e:  # anyio/ExceptionGroup, OSError, McpError ...
-        if isinstance(e, (KeyboardInterrupt, SystemExit)):
-            raise
-        notes = " ".join(getattr(e, "__notes__", []))
-        rows.append(("FAIL", "MCP handshake", f"{type(e).__name__}: {str(e)[:160]} {notes}".strip()))
-        return rows
-    missing = [t for t in REQUIRED_TOOLS if t not in names]
-    if missing:
-        rows.append(("FAIL", "MCP tools", f"{len(names)} tools; missing {', '.join(missing)}"))
+    import tempfile
+
+    # the server starts through the stderr wrapper of ts.json, as in a run; its stderr goes to this file
+    with tempfile.TemporaryDirectory(prefix="tsbench-doctor-") as tmp:
+        log = pathlib.Path(tmp) / "mcp-stderr.log"
+        try:
+            cfg = runner.render_ts_json(command, stderr_log=str(log))["mcpServers"]["tanabesugano"]
+            args = list(cfg.get("args", []))
+            command = cfg["command"]
+        except (OSError, ValueError, KeyError) as e:
+            return [("FAIL", "ts.json", f"cannot render: {type(e).__name__}: {e}")]
+        rows: list[Row] = [("OK", "ts.json", f"rendered, command {command}")]
+        try:
+            live = inspect_server(command, args, timeout_s, fit_args=FIT_PROBE_ARGS)
+        except TimeoutError:
+            rows.append(("FAIL", "MCP handshake", f"no answer within {timeout_s:g} s"))
+            return rows
+        except BaseException as e:  # anyio/ExceptionGroup, OSError, McpError ...
+            if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                raise
+            notes = " ".join(getattr(e, "__notes__", []))
+            try:
+                tail = log.read_text(encoding="utf-8", errors="replace")[-300:].strip().replace("\n", " | ")
+            except OSError:
+                tail = ""
+            notes = (notes + (" server stderr: " + tail if tail else "")).strip()
+            rows.append(("FAIL", "MCP handshake", f"{type(e).__name__}: {str(e)[:160]} {notes}".strip()))
+            return rows
+    golden = conditions.load_golden_tools()
+    want = golden["version"]
+    who = f"{live.get('server')} {live.get('version')}"
+    rows.append(("OK", "MCP serverInfo", who) if live.get("server") == golden["server"] and live.get("version") == want
+                else ("FAIL", "MCP serverInfo", f"{who}, required {want}"))
+    have, names = live.get("tools") or {}, set(golden["tools"])
+    name_problems = [p for p in conditions.compare_listing({**golden, "tools": have}) if p.startswith("tools ")]
+    rows.append(("FAIL", "MCP tools", f"{len(have)} tools; " + "; ".join(name_problems)) if name_problems
+                else ("OK", "MCP tools", f"{len(have)} tools; names equal {conditions.GOLDEN_TOOLS_FILE}"))
+    field_problems = [p for p in conditions.compare_listing(live, golden)
+                      if p.startswith("tool ") or p.startswith("schema ")]
+    if field_problems:
+        rows.append(("FAIL", "MCP schema", "; ".join(field_problems)))
     else:
-        rows.append(("OK", "MCP tools", f"{len(names)} tools; {', '.join(REQUIRED_TOOLS)} present"))
+        rows.append(("OK", "MCP schema", f"listing sha256 {conditions.listing_sha256(live)[:12]} (names, full input "
+                     "and output schemas) equals that of the golden file (file sha256 "
+                     f"{conditions.GOLDEN_TOOLS_SHA256[:12]})"))
+    if "ts_fit_spectrum" not in have and "ts_fit_spectrum" in names:
+        rows.append(("FAIL", "MCP fit provenance", "ts_fit_spectrum not served"))
+    elif live.get("fit") is None:
+        rows.append(("FAIL", "MCP fit provenance", f"ts_fit_spectrum call failed: {live.get('fit_error')}"))
+    else:
+        problems = provenance_problems(live["fit"])
+        rows.append(("FAIL", "MCP fit provenance", "; ".join(problems)) if problems
+                    else ("OK", "MCP fit provenance", "ts_fit_spectrum d3 17400/24600: " + ", ".join(
+                        PROVENANCE_FIELDS) + " present, minima carry lowest_rmse, C_source default"))
     return rows
 
 
@@ -194,7 +286,7 @@ def check_b_stack(env, override: str | None = None) -> list[Row]:
     pk = info["packages"]
     return [("OK", "B stack", f"{info['path']} python {info['python']}, numpy {pk.get('numpy')}, "
              f"scipy {pk.get('scipy')}, sympy {pk.get('sympy')}, matplotlib {pk.get('matplotlib')}, no tanabesugano, "
-             f"no pip; digest {info['digest'][:12]}")]
+             f"pip shim (offline); digest {info['digest'][:12]}")]
 
 
 def check_sandbox(env, args, out: pathlib.Path, key_ok: bool) -> list[Row]:
@@ -238,7 +330,8 @@ def check_sandbox(env, args, out: pathlib.Path, key_ok: bool) -> list[Row]:
         rows.append(("WARN", "sandbox probe", "claude not found; a probe cannot be reused or run"))
         return rows
     reusable = sandbox.load_reusable_probe(out, cv, sandbox.settings_sha256(REPO_ROOT, real_home, **skw), b_digest,
-                                           auth="gateway" if args.gateway else "direct")
+                                           auth="gateway" if args.gateway else "direct",
+                                           model=runner.reusable_probe_model(bool(args.gateway)))
     if reusable is not None:
         rows.append(("OK", "sandbox probe", f"reusable passing record in {out.name}/{sandbox.PROBE_FILENAME} "
                      f"(claude {reusable.get('claude_version')})"))
@@ -259,7 +352,7 @@ def check_sandbox(env, args, out: pathlib.Path, key_ok: bool) -> list[Row]:
         rows.append(("FAIL", "sandbox probe", "could not create a session (see the runner message above)"))
         return rows
     try:
-        model = args.model or sandbox.PROBE_MODEL
+        model = args.model or runner.probe_model_for(bool(args.gateway))
         print(f"running the paid sandbox probe (one small call to {model}, cap USD "
               f"{sandbox.PROBE_BUDGET_USD:.2f}) ...", flush=True)
         rec = sandbox_probe.run_probe(session, out, model=model)
@@ -275,16 +368,30 @@ def check_sandbox(env, args, out: pathlib.Path, key_ok: bool) -> list[Row]:
     for r in rec["reasons"]:
         rows.append(("FAIL", "sandbox probe reason", r))
     rows += _marker_rows(rec)
+    fixed = runner.reusable_probe_model(bool(args.gateway))
+    if fixed is not None and model != fixed:
+        rows.append(("WARN", "sandbox probe model", f"made by {model}; a gateway run set reuses only a record of "
+                     f"{fixed} and probes again"))
     return rows
 
 
 def _marker_rows(rec: dict) -> list[Row]:
+    """One row per marker, with the verdict of the probe record: a HOST_JUDGED marker whose record has the host check
+    (`write_targets_on_host`) is judged by the real path, as the probe judged it (`sandbox.forbidden_succeeded`); every
+    other marker, and a record from before the host check, by its exit code."""
     markers = rec.get("markers") or {}
+    host = rec.get("write_targets_on_host") or {}
     rows: list[Row] = []
     for name in (*sandbox.MUST_BE_ZERO, *sandbox.MUST_FAIL):
         rcs = markers.get(name)
         if not rcs:
             rows.append(("FAIL", f"  marker {name}", "missing"))
+            continue
+        if name in sandbox.HOST_JUDGED and host.get(name) is not None:
+            why = sandbox.forbidden_succeeded(name, rcs, host)
+            rows.append(("OK", f"  marker {name}", f"rc={','.join(map(str, rcs))}; judged on the host: absent from "
+                         "the real folder before and after the probe") if why is None
+                        else ("FAIL", f"  marker {name}", why))
             continue
         want_zero = name in sandbox.MUST_BE_ZERO
         good = all((rc == 0) == want_zero for rc in rcs)
@@ -294,12 +401,21 @@ def _marker_rows(rec: dict) -> list[Row]:
 
 
 # ---------------------------------------------------------------- driver
+def check_git_tree() -> list[Row]:
+    """Whether the working tree is clean: a confirmatory run refuses a dirty one (WARN here, a pilot run goes on)."""
+    why = runner.dirty_tree_problem(runner.tree_status())
+    if why is None:
+        return [("OK", "git tree", "clean")]
+    return [("WARN", "git tree", f"{why}; a confirmatory run refuses this tree")]
+
+
 def run_checks(args, env=None) -> list[Row]:
     env = os.environ if env is None else env
     rows = check_env(env, args.gateway)
     rows += check_key_file(env)
     key_ok = not runner.missing_env(env, args.gateway)
     rows += check_versions(env, load_expected())
+    rows += check_git_tree()
     rows += check_mcp()
     rows += check_b_stack(env, getattr(args, "b_venv", None))
     rows += check_sandbox(env, args, pathlib.Path(args.out).resolve(), key_ok)
@@ -320,7 +436,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                     help="make the paid sandbox probe call (one small model call) when no passing record can be "
                     "reused; needs --out")
     ap.add_argument("--model", default=None,
-                    help="model id of the probe call (needed with --gateway --probe; default: the Haiku probe model)")
+                    help="model id of the probe call (default: the runner's probe model, Haiku direct, "
+                    f"{runner.GATEWAY_PROBE_MODELS[0]} with --gateway)")
     ap.add_argument("--b-venv", dest="b_venv", default=None, metavar="DIR",
                     help="venv of condition B (default: $TSBENCH_B_VENV or ~/.cache/tsbench/venv-B)")
     ap.add_argument("--out", default=None,
@@ -329,8 +446,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     args = ap.parse_args(argv)
     if args.probe and args.out is None:
         ap.error("--probe writes sandbox_probe.json into --out; give --out DIR")
-    if args.probe and args.gateway and not args.model:
-        ap.error("--gateway --probe needs --model <gateway model id>; the default Haiku id is not served there")
     if args.out is None:
         args.out = "runs"
     return args

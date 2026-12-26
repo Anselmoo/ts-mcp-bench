@@ -25,14 +25,22 @@ COMMANDS: dict[tuple[str, ...], tuple[str, str]] = {
     ("plan",): ("tsbench.plan.__main__:main", "build or validate a run plan (plan build | plan validate)"),
     ("plan", "estimate"): ("tsbench.plan.estimate:main", "estimate the cost and wall time of a plan"),
     ("run",): ("tsbench.run.runner:main", "execute a plan: one claude call per planned run"),
+    ("verify-run-set",): (
+        "tsbench.run.verify:main", "check a run folder for gaps: sidecars, transcripts, archives, hashes, costs",
+    ),
     ("score",): ("tsbench.score.score:main", "score a run folder: scores.csv and rates.csv"),
     ("score", "path"): (
         "tsbench.score.solution_path:main",
         "solution path per transcript: code, output and the step behind each answer number",
     ),
     ("metrics",): ("tsbench.stats.metrics:main", "metrics of a scored run folder"),
-    ("stats", "hypotheses"): ("tsbench.stats.hypotheses:main", "the preregistered tests (H1-H3) from scores or rates"),
+    ("stats", "hypotheses"): (
+        "tsbench.stats.hypotheses:main", "Study 1 tests (H1-H4) from scores or rates; refuses task set v3",
+    ),
     ("stats", "power"): ("tsbench.stats.power:main", "simulation-based power"),
+    ("stats", "families"): (
+        "tsbench.stats.families:main", "the preregistered Study 2 analysis (H1 -> H2 -> H3a-c): families.json",
+    ),
     ("figures",): (
         "tsbench.figures.cli:main",
         "draw the figures (PDF, SVG, PNG, TIFF + source CSV; --check)",
@@ -70,6 +78,10 @@ COMMANDS: dict[tuple[str, ...], tuple[str, str]] = {
         "tsbench.analyze.provenance:main", "origin of each answer number: tool, typed, fit copied or changed, none",
     ),
     ("analyze", "effort"): ("tsbench.analyze.effort:main", "thinking, tokens, turns, time and timeouts per run"),
+    ("analyze", "tool-use"): (
+        "tsbench.analyze.tool_use:main",
+        "per run: Bash kinds, Python imports, pip, tool errors, rejected StructuredOutput attempts, images",
+    ),
     ("release", "gate"): (
         "tsbench.release.gate:main", "fail if private material or forbidden text would enter a release",
     ),

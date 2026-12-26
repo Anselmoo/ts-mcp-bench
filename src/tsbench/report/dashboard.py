@@ -43,6 +43,7 @@ from tsbench.report.base import (
     solved,
     split_refusal,
     split_tasks,
+    tasks_of_run_sets,
 )
 from tsbench.report.page import href
 from tsbench.report.svg.base import round_half_up
@@ -74,8 +75,10 @@ def load_pilot_tasks() -> dict:
     return split_tasks("pilot")
 
 
-def load_tasks(split: str = "pilot") -> dict:
+def load_tasks(split: str = "pilot", run_sets=None) -> dict:
     """The tasks of `split` by id (`load_pilot_tasks` for the pilot)."""
+    if run_sets:
+        return tasks_of_run_sets(run_sets, split)
     return load_pilot_tasks() if split == "pilot" else split_tasks(split)
 
 
@@ -613,12 +616,22 @@ def _seconds_of(r):
     return as_number(r.get("wall_time_s")) if s is None else s
 
 
+DESCRIPTIVE_CLASSES = ("K5_undetermined",)  # Study 2: descriptive only, never pooled into the headline tiles
+
+
+def _class_of(r: dict) -> str:
+    return _text(r.get("class")) or _text((r.get("_task") or {}).get("class"))
+
+
 def _verdict(data) -> dict | None:
     """The first section: a tile per condition (`hero`), the paired differences of every model (`contrasts`), and with
-    several models one card per model (`cards`); with one model its task-by-task figure (`pairs`)."""
-    rows = data["rows"]
-    if not rows:
+    several models one card per model (`cards`); with one model its task-by-task figure (`pairs`). K5 runs (Study 2,
+    descriptive only) are left out of all of them and counted in `left_out`."""
+    every = data["rows"]
+    if not every:
         return None
+    rows = [r for r in every if _class_of(r) not in DESCRIPTIVE_CLASSES] or every
+    left_out = len(every) - len(rows)
     cells = _by_cell(rows)
     models = sorted({m for m, _ in cells}, key=model_key)
     ns = {m: max([len(cells.get((m, k), [])) for k in BASE] + [0]) for m in models}
@@ -628,7 +641,9 @@ def _verdict(data) -> dict | None:
         flags = [dict(f, cond=k) for k in BASE for f in page.flag_notes(_evaluable(cells.get((m, k), [])))]
         cards.append({"model": m, "rate": _rate(m, cells, ns[m], nmax), "ledger": _ledger(cells, m),
                       "pairs": _pairs(cells, m), "flags": flags})
-    return {"hero": _hero(rows), "contrasts": [x for m in models for x in _contrasts(cells, m)],
+    return {"hero": _hero(rows), "left_out": (f"{page.plural(left_out, 'run')} of K5 (descriptive only, in no test) "
+                                              "are not in these figures; the task list shows them.") if left_out
+            else "", "contrasts": [x for m in models for x in _contrasts(cells, m)],
             "models": len(models) > 1, "cards": cards if len(cards) > 1 else [],
             "pairs": cards[0]["pairs"] if len(cards) == 1 else None}
 
@@ -844,13 +859,16 @@ def default_title(data: dict) -> str:
 def context(data: dict, title: str | None = None, split: str = "pilot", doi: str | None = None) -> dict:
     """The data of the page as plain strings, numbers, lists and dicts; templates/dashboard.html.j2 turns it into HTML.
     `verdict`, `charts` and `grid` are None when there are no runs. `split` and `doi` are those of the page; the
-    preregistered tests (`prereg`) are read only for the confirmatory split."""
+    Study 2 analysis (`families`, families.json) is read for every split, a pilot block carrying its label; the Study 1
+    tests (`prereg`, hypotheses.json) only for the confirmatory split and only without families.json."""
     provenance = _provenance(data)
     run_sets = _run_sets(data)
     n_sets = sum(len(f["sets"]) for f in run_sets)
-    tests = prereg.hypotheses([pathlib.Path(s["path"]) for s in data["sets"]]) if split == "confirmatory" else []
+    paths = [pathlib.Path(s["path"]) for s in data["sets"]]
+    fams = prereg.families(paths)
+    tests = prereg.hypotheses(paths) if split == "confirmatory" and not fams else []
     return {"title": title or default_title(data), "stamp": _stamp(data, provenance["period"], split, doi),
-            "split": split, "doi": doi, "prereg": tests, "facts": _facts(data),
+            "split": split, "doi": doi, "prereg": tests, "families": fams, "facts": _facts(data),
             "run_sets": run_sets, "run_sets_head": f"{page.plural(n_sets, 'run set')} in "
                                                    f"{page.plural(len(run_sets), 'family', 'families')}",
             "notes": list(data["notes"]), "verdict": _verdict(data), "charts": _charts(data), "grid": _grid(data),
@@ -900,7 +918,12 @@ def main(argv: list[str] | None = None) -> int:
     if refused := split_refusal(run_sets, a.split, a.preregistered):
         print(f"tsbench report dashboard: {refused}", file=sys.stderr)
         return 2
-    data = collect(run_sets, out, load_tasks(a.split))
+    try:
+        tasks = load_tasks(a.split, run_sets)
+    except ValueError as exc:
+        print(f"tsbench report dashboard: {exc}", file=sys.stderr)
+        return 2
+    data = collect(run_sets, out, tasks)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(build_html(data, a.title, a.split, a.preregistered), encoding="utf-8")
     print(f"wrote {out} ({page.plural(len(data['rows']), 'run')} from {page.plural(len(data['sets']), 'run set')})")

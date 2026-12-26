@@ -405,14 +405,16 @@ def test_run_data_under_results_still_fails_on_home_paths_and_names(repo, capsys
 
 
 def test_the_published_analysis_under_results_is_not_private(repo, capsys):
-    add(repo, "results/analysis/plan-1/effort/README.md", "results/analysis/plan-1/strategy/runs.csv")
+    add(repo, "results/analysis/plan-1/effort/README.md", "results/analysis/plan-1/strategy/runs.csv",
+        "results/study-1/analysis/plan-1/effort/README.md", "results/study-2/analysis/reproduce.py")
     assert gate.main([]) == 0
     assert capsys.readouterr().out.startswith("clean:")
 
 
 @pytest.mark.parametrize("name", ["analysis/out.csv", "src/results/analysis/out.csv", "results/pilot/x.csv",
                                   "results/analysis/pilot/x.csv", "results/analysis/plan-1/.claude/x.json",
-                                  "results/analysis/.env"])
+                                  "results/analysis/.env", "results/study-3/analysis/x.csv",
+                                  "results/study-2/analysis/pilot/x.csv", "src/results/study-1/analysis/x.csv"])
 def test_only_the_analysis_folder_of_results_leaves_the_private_rule(repo, capsys, name):
     add(repo, name)
     assert gate.main([]) == 1

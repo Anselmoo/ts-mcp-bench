@@ -85,3 +85,17 @@ def test_python_m_tsbench_figures_help_in_a_new_process():
     done = _python_m("tsbench.figures", "--help")
     assert done.returncode == 0, done.stderr
     assert done.stdout.startswith("usage: tsbench figures") and "--runs DIR" in done.stdout
+
+
+def test_the_menu_names_which_study_each_stats_command_analyses():
+    """`stats hypotheses` is the Study 1 analysis and refuses task set v3; `stats families` is the preregistered
+    analysis of Study 2. The menu must say so, or a reader of `tsbench --help` runs the wrong one for Study 2.
+
+    Red before the fix: AssertionError: assert ('Study 1' in 'the preregistered tests (H1-H3) from scores or rates').
+    """
+    from tsbench.cli import COMMANDS
+
+    hypotheses = COMMANDS[("stats", "hypotheses")][1]
+    families = COMMANDS[("stats", "families")][1]
+    assert "Study 1" in hypotheses and "v3" in hypotheses
+    assert "Study 2" in families and "preregistered" in families and "H1 -> H2 -> H3a-c" in families

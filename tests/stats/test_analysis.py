@@ -5,7 +5,7 @@ import warnings
 
 import numpy as np
 import pytest
-from scipy import stats
+from wilcoxon_oracle import brute_force
 
 from tsbench.stats.analysis import bootstrap_ci, holm, mcnemar_exact, paired_majority, paired_rates
 
@@ -53,9 +53,9 @@ def test_paired_rates_uses_the_pratt_zero_method():
     b = np.round(np.clip(a + rng.normal(0.1, 0.2, 12), 0, 1), 2)
     b[3] = a[3]                                                  # one tied pair
     d = np.round(b - a, 9)                                       # two-decimal rates: ties are decided on the grid
-    pratt = stats.wilcoxon(d, zero_method="pratt").pvalue
-    assert paired_rates(a, b) == pytest.approx(float(pratt))
-    assert pratt != pytest.approx(stats.wilcoxon(d, zero_method="wilcox").pvalue, abs=0.05)   # the choice matters
+    pratt = brute_force(d)                                       # exact, zeros ranked (Pratt)
+    assert paired_rates(a, b) == pytest.approx(pratt)
+    assert pratt != pytest.approx(brute_force(d[d != 0]), abs=0.005)  # the zero method matters
 
 
 def test_paired_rates_k3_ties_are_decided_on_a_grid_not_by_the_last_bit():
@@ -63,12 +63,12 @@ def test_paired_rates_k3_ties_are_decided_on_a_grid_not_by_the_last_bit():
     # the last bit, so the float ranking breaks ties (and zeros) by rounding noise
     ca = np.array([0, 0, 0, 0, 2, 2, 2, 2, 1, 1, 3, 3])
     cb = np.array([1, 1, 1, 1, 3, 3, 3, 3, 0, 0, 2, 2])
-    on_counts = float(stats.wilcoxon(cb - ca, zero_method="pratt").pvalue)
-    assert on_counts == pytest.approx(0.3877, abs=1e-4)
+    on_counts = brute_force(cb - ca)
+    assert on_counts == pytest.approx(397 / 1024)  # exact over the 2**12 sign vectors
     assert paired_rates(ca / 3, cb / 3) == pytest.approx(on_counts)
     # a zero difference computed from different rate pairs is a zero: (2/3 - 1/3) - 1/3 style noise must not count
     a, b = np.array([1 / 3, 2 / 3, 0.0, 1.0, 1 / 3, 0.0]), np.array([2 / 3, 1.0, 1 / 3, 1.0, 1 / 3, 2 / 3])
-    on_counts = float(stats.wilcoxon(np.array([1, 1, 1, 0, 0, 2]), zero_method="pratt").pvalue)
+    on_counts = brute_force(np.array([1, 1, 1, 0, 0, 2]))
     assert paired_rates(a, b) == pytest.approx(on_counts)
 
 

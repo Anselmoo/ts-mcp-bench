@@ -19,6 +19,7 @@ import re
 import sys
 
 from tsbench.core.api_errors import is_context_overflow
+from tsbench.core.toolnames import is_bash
 from tsbench.report import page
 from tsbench.report.base import HARNESS, not_evaluable
 from tsbench.score.extract import STRUCTURED_TOOL, read_transcript
@@ -63,7 +64,7 @@ def outcome_of(correct: bool, category: str, limited: bool) -> str:
 
 def _short_input(name: str, inp) -> str:
     if isinstance(inp, dict):
-        if name == "Bash" and isinstance(inp.get("command"), str):
+        if is_bash(name) and isinstance(inp.get("command"), str):
             return one_line(inp["command"], 200)
         return one_line(json.dumps(inp, ensure_ascii=False), 200)
     return one_line(inp, 200)
@@ -121,7 +122,7 @@ def _condition_from_tools(tools: list[str]) -> str:
     real = [t for t in tools if t != STRUCTURED_TOOL]
     if any(t.startswith("mcp__") for t in real):
         return "C"
-    return "B" if "Bash" in real else "A"
+    return "B" if any(is_bash(t) for t in real) else "A"
 
 
 def _path_facts(path: pathlib.Path) -> dict:
@@ -147,14 +148,14 @@ def _sidecar(path: pathlib.Path) -> dict:
 def load_pilot_task(task_id: str, path: pathlib.Path) -> dict:
     """The pilot task from the task set. Confirmatory ids (C-...) or a path through `confirmatory` are refused before
     any task is loaded."""
-    if task_id.startswith("C-") or "confirmatory" in path.resolve().parts:
+    if task_id.startswith(("C-", "S2-C-")) or "confirmatory" in path.resolve().parts:  # v2 and v3 confirmatory ids
         raise Refusal(
             "Refused: this is a transcript of the confirmatory tasks. Task text, reference and tolerance stay "
             "hidden until preregistration; this command explains pilot runs only."
         )
-    from tsbench.tasks import load  # the only permitted reader of the task file
+    from tsbench.report.base import tasks_of_runs  # the task set of the run set: <runs>/<model>/<cond>/<effort>/
 
-    tasks = {t["id"]: t for t in load("pilot")}
+    tasks = tasks_of_runs(path.resolve().parents[3], "pilot")
     if task_id not in tasks:
         raise Refusal(f"Task {task_id} is not in the pilot split of the task set.")
     return tasks[task_id]

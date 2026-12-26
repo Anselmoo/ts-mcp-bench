@@ -10,8 +10,8 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # prose pages that are written by hand
-DOCS = {"README.md", "CONTRIBUTING.md", "docs/pipeline.md", "docs/functional-test.md", "docs/methods.md",
-        "contrib/gateway/README.md"}
+DOCS = {"README.md", "CONTRIBUTING.md", "CHANGELOG.md", "docs/pipeline.md", "docs/functional-test.md",
+        "docs/methods.md", "contrib/gateway/README.md"}
 # markdown that is data or belongs to a vendored copy
 DATA = {"src/tsbench/data/tasks/rubric.md", "src/tsbench/_vendor/figura/README.md"}
 

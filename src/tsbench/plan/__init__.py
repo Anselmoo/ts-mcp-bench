@@ -41,15 +41,18 @@ SCHEMA_VERSION = 4
 # 3: runs carry answer_schema + answer_schema_sha256, pins.answer_schemas
 # 2: answer_format is an object (enforced via --json-schema), pins.answer_schema_sha256
 ANSWER_FORMATS = {"fit": "contract_answer_v1", "curve": "contract_curve_v1", "batch": "contract_batch_v1",
-                  "pairing": "contract_pairing_v1", "diagram": "contract_diagram_v1"}
+                  "pairing": "contract_pairing_v1", "diagram": "contract_diagram_v1",
+                  # Study 2 (task set v3); their system prompts (<stem>_<schema>.txt) come with the v3 task set
+                  "fit_v3": "contract_answer_v3", "interval_v3": "contract_interval_v3",
+                  "series_v3": "contract_series_v3"}
 DEFAULT_SYSTEM_PROMPT = "prompts/neutral.txt"  # a resource id (tsbench.core.resource), never a path
 SEALED_NAME = "plan.sealed.json"
 PLAN_NAME = "plan.jsonl"
 
 __all__ = ["PlanError", "Plan", "b_stack_digest", "build_from_spec", "build_plan", "canonical", "check_pins",
-           "live_pins", "load_plan", "plan_id_of", "render_markdown", "require_preregistration", "serialize",
-           "spec_from_flags", "validate_instance", "validate_lines", "write_plan", "write_sealed",
-           "write_text_atomic"]
+           "check_sealed_plan", "live_pins", "run_order_problem", "load_plan", "plan_id_of", "render_markdown",
+           "require_preregistration", "serialize", "spec_from_flags", "task_set_of", "validate_instance",
+           "validate_lines", "write_plan", "write_sealed", "write_text_atomic"]
 
 
 class PlanError(ValueError):
@@ -72,10 +75,10 @@ def plan_id_of(runs: list[dict]) -> str:
     return sha256_text(body)
 
 
-def tasks_subset_sha256(split: str) -> str | None:
-    """The `pilot` / `confirmatory` line of tasks.sha256 (None if the file does not have it)."""
-    from tsbench.tasks import HASH_PATH
-    for line in HASH_PATH.read_text(encoding="utf-8").splitlines():
+def tasks_subset_sha256(split: str, version: str = "v2") -> str | None:
+    """The `pilot` / `confirmatory` line of the task set's tasks.sha256 (None if the file does not have it)."""
+    from tsbench.tasks import hash_path
+    for line in hash_path(version).read_text(encoding="utf-8").splitlines():
         digest, _, name = line.partition("  ")
         if name == split:
             return digest
@@ -96,6 +99,59 @@ def answer_format(schema: str = "fit") -> dict:
     from tsbench import conditions
     return {"name": ANSWER_FORMATS[schema], "enforced": "json-schema",
             "schema_sha256": conditions.get_answer_schema(schema).sha256}
+
+
+RUN_ORDER_SEED = 20261201
+RUN_ORDER_RULE = ("blocks of k, task (file order), model, effort; inside each block the conditions in the order of a "
+                  "permutation drawn from sha256(seed, k, task, model, effort)")
+
+
+def condition_order(conditions: list[str], k: int, task_id: str, model: str, effort: str) -> list[str]:
+    """The conditions of one block of the plan in a seeded order: a permutation drawn from the sha256 of RUN_ORDER_SEED
+    and the block's key, the same on every build. The run records do not carry it, so the plan_id (over the records
+    in run_id order) does not depend on it."""
+    return seeded_condition_order(conditions, k, task_id, model, effort, RUN_ORDER_SEED)
+
+
+def seeded_condition_order(conditions: list[str], k: int, task_id: str, model: str, effort: str,
+                           seed: int) -> list[str]:
+    """`condition_order` with the seed given (a header's `run_order.seed`)."""
+    import random
+
+    digest = hashlib.sha256(f"{seed}|{k}|{task_id}|{model}|{effort}".encode()).hexdigest()
+    order = list(conditions)
+    random.Random(int(digest[:16], 16)).shuffle(order)
+    return order
+
+
+def run_order_problem(plan: Plan) -> str | None:
+    """None when the run records of `plan` stand in the order its header records (`run_order`): blocks of k, task (the
+    order in which the file first names the tasks), model and effort as the spec lists them, and inside each block the
+    conditions in the permutation recomputed from the seed and the block key. Else the first position that differs.
+    The plan_id does not cover the order (it is taken over the records in run_id order), so this is the check that a
+    re-sorted file (all A, then all B, ...) cannot run under the same plan_id. A header without `run_order` (a plan
+    built before the seeded order) gives None."""
+    from tsbench.conditions import argv as argv_mod
+
+    order = plan.header.get("run_order")
+    if not order:
+        return None
+    spec = plan.header["spec"]
+    seed = order["seed"]
+    tasks = list(dict.fromkeys(r["task_id"] for r in plan.runs))
+    ks = sorted({r["k"] for r in plan.runs})
+    want = [argv_mod.run_id_of(m, c, e, t, k)
+            for k in ks for t in tasks for m in spec["models"] for e in spec["efforts"]
+            for c in (condition_order(spec["conditions"], k, t, m, e) if seed == RUN_ORDER_SEED
+                      else seeded_condition_order(spec["conditions"], k, t, m, e, seed))]
+    have = [r["run_id"] for r in plan.runs]
+    if have == want:
+        return None
+    pos = next((i for i, (a, b) in enumerate(zip(have, want, strict=False)) if a != b), min(len(have), len(want)))
+    got = have[pos] if pos < len(have) else "the end of the file"
+    expected = want[pos] if pos < len(want) else "the end of the file"
+    return (f"the run records are not in the seeded order of the header (seed {seed}): position {pos + 1} holds "
+            f"{got}, the order gives {expected}")
 
 
 def system_prompt_for(spec_file: str, schema: str) -> str:
@@ -124,7 +180,7 @@ def tools_expected(cond_key: str) -> dict:
         raise PlanError(f"unknown condition {cond_key!r}") from None
 
 
-EXPECTED_FLAGS = {"A": [], "B": ["b_no_tool_use"], "C": ["c_no_mcp_call"]}
+EXPECTED_FLAGS = {"A": [], "B": ["b_no_tool_use"], "C": ["c_no_mcp_call"], "C_named": ["c_no_mcp_call"]}
 
 
 def argv_template(cond_key: str, model: str, effort: str, max_turns: int, schema: str = "fit",
@@ -165,11 +221,51 @@ def serialize(header: dict, runs: list[dict]) -> str:
     return "".join(canonical(rec) + "\n" for rec in [header, *runs])
 
 
+def gateway_models_of(spec: dict, snapshot: dict | None) -> dict | None:
+    """The header's `gateway_models` of a gateway plan: {sha256 of the /v1/models snapshot file, inputs: {plan model:
+    its input kinds}}. Without --gateway: None (a snapshot given anyway is not recorded). A gateway plan with condition
+    C (or C_named) needs a snapshot, since it alone decides which models are text-only; every plan model must be in a
+    given snapshot. Raises PlanError."""
+    from tsbench import conditions
+    if not spec.get("gateway"):
+        return None
+    if snapshot is None:
+        if any(c in ("C", "C_named") for c in spec["conditions"]):
+            raise PlanError("a gateway plan with condition C needs --gateway-models FILE (a snapshot of the gateway's "
+                            "/v1/models): its `input` lists decide which models are text-only")
+        return None
+    try:
+        inputs = {m: conditions.model_inputs(m, snapshot["inputs"]) for m in spec["models"]}
+    except conditions.GatewayModelsError as e:
+        raise PlanError(f"{e} ({snapshot['sha256'][:12]}); take a current snapshot or drop the model") from None
+    return {"sha256": snapshot["sha256"], "inputs": inputs}
+
+
+def effort_used_of(record: dict) -> str:
+    """The effort a plan record sends: its `effort_used` (present only where the effort rule changes the requested
+    level), else its `effort`. Raises PlanError when that is not what the effort rule gives now
+    (`argv.effort_used`): a plan built before the rule would send a level the model rejects (DeepSeek V4.1 and
+    medium)."""
+    from tsbench.conditions import argv as argv_mod
+    try:
+        want = argv_mod.effort_used(record["model"], record["effort"])
+    except ValueError as e:
+        raise PlanError(f"{record.get('run_id')}: {e}") from None
+    have = record.get("effort_used", record["effort"])
+    if have != want:
+        raise PlanError(f"{record.get('run_id')}: effort_used {have!r} in the plan, the effort rule gives {want!r} for "
+                        f"{record['model']} at {record['effort']!r}; rebuild the plan")
+    return have
+
+
 def build_plan(tasks: list[dict], spec: dict, *, pins: dict | None = None, created_utc: str | None = None,
-               git_commit: str | None = None, tasks_sha256: str | None = None) -> Plan:
-    """Expand the spec to the cross product. Order: k, task (file order), model, effort, condition, so a run stopped
-    by the budget leaves a balanced partial matrix. The optional `k_from` (default 1) starts the repetitions there: a
-    stage plan of the staged design holds the layers k_from..k only; the optional `stage` is a label."""
+               git_commit: str | None = None, tasks_sha256: str | None = None,
+               gateway_models: dict | None = None) -> Plan:
+    """Expand the spec to the cross product. Order: k, task (file order), model, effort, and the conditions of each
+    such block in their seeded order (`condition_order`). The runner's budget guard starts or stops only whole blocks,
+    so a budget stop leaves a balanced partial matrix. The optional `k_from` (default 1) starts the repetitions there: a
+    stage plan of the staged design holds the layers k_from..k only; the optional `stage` is a label.
+    `gateway_models` is a /v1/models snapshot (`conditions.read_gateway_models`); see `gateway_models_of`."""
     from tsbench import conditions
     from tsbench.conditions import argv as argv_mod
     for key in ("split", "models", "conditions", "efforts", "k", "budget_usd"):
@@ -194,6 +290,10 @@ def build_plan(tasks: list[dict], spec: dict, *, pins: dict | None = None, creat
     for e in spec["efforts"]:
         if e not in argv_mod.EFFORTS:
             raise PlanError(f"effort {e!r} not in {argv_mod.EFFORTS}")
+    try:
+        used_effort = {m: {e: argv_mod.effort_used(m, e) for e in spec["efforts"]} for m in spec["models"]}
+    except ValueError as err:
+        raise PlanError(str(err)) from None
     if spec["k"] < 1 or spec["budget_usd"] <= 0:
         raise PlanError("k must be >= 1 and budget_usd > 0")
     k_from = spec.get("k_from", 1)
@@ -201,8 +301,8 @@ def build_plan(tasks: list[dict], spec: dict, *, pins: dict | None = None, creat
         raise PlanError(f"k_from must be an integer in 1..k, got {k_from!r}")
     sp_cache: dict[str, tuple[str, str]] = {}  # file -> (text, sha256)
 
-    def system_prompt(schema: str) -> tuple[str, str, str]:
-        rel = system_prompt_for(spec["system_prompt_file"], schema)
+    def system_prompt(schema: str, cond: str = "") -> tuple[str, str, str]:
+        rel = system_prompt_for(conditions.SYSTEM_PROMPT_STEM.get(cond, spec["system_prompt_file"]), schema)
         if rel not in sp_cache:
             try:
                 text = resource(rel).read_text(encoding="utf-8")  # rel is a resource id (tsbench.core)
@@ -218,16 +318,19 @@ def build_plan(tasks: list[dict], spec: dict, *, pins: dict | None = None, creat
         system_prompt(schema)
 
     b_digest = (pins or {}).get("b_stack_sha256")
+    recorded_models = gateway_models_of(spec, gateway_models)
+    model_inputs = recorded_models["inputs"] if recorded_models else None
     runs: list[dict] = []
     for i in range(k_from, spec["k"] + 1):
         for t in tasks:
             for m in spec["models"]:
                 for e in spec["efforts"]:
-                    for c in spec["conditions"]:
+                    for c in condition_order(spec["conditions"], i, t["id"], m, e):
                         schema = task_answer_schema(t)
-                        sp_rel, sp_text, sp_sha = system_prompt(schema)
+                        sp_rel, sp_text, sp_sha = system_prompt(schema, c)
                         turns = conditions.max_turns(c)
-                        blocked = conditions.disallowed_tools(c, m, bool(spec["gateway"]))
+                        blocked = conditions.disallowed_tools(c, m, bool(spec["gateway"]), model_inputs)
+                        sent = used_effort[m][e]
                         runs.append({
                             "kind": "run",
                             "run_id": argv_mod.run_id_of(m, c, e, t["id"], i),
@@ -237,14 +340,17 @@ def build_plan(tasks: list[dict], spec: dict, *, pins: dict | None = None, creat
                             "system_prompt_file": sp_rel,
                             "system_prompt_sha256": sp_sha, "system_prompt_text": sp_text,
                             "model": m, "effort": e, "condition": c, "k": i, "max_turns": turns,
+                            "wall_timeout_s": conditions.wall_timeout_s(c),
                             "tools_expected": tools_expected(c),
-                            "argv_template": argv_template(c, m, e, turns, schema, blocked),
+                            "argv_template": argv_template(c, m, sent, turns, schema, blocked),
                             "disallowed_tools": blocked,
                             "expected_flags": list(EXPECTED_FLAGS[c]),
                             "answer_schema": schema,
                             "answer_schema_sha256": conditions.get_answer_schema(schema).sha256,
                             "answer_format": answer_format(schema),
                         })
+                        if sent != e:  # only then: the plan_id of every plan the rule does not touch stays as it was
+                            runs[-1]["effort_used"] = sent
                         if c == "B" and b_digest:
                             runs[-1]["b_stack_sha256"] = b_digest
     ids = [r["run_id"] for r in runs]
@@ -254,11 +360,17 @@ def build_plan(tasks: list[dict], spec: dict, *, pins: dict | None = None, creat
         "kind": "header", "schema_version": SCHEMA_VERSION, "plan_id": plan_id_of(runs),
         "created_utc": created_utc or dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         "spec": spec,
-        "tasks_sha256": tasks_sha256 if tasks_sha256 is not None else tasks_subset_sha256(spec["split"]),
+        "tasks_sha256": (tasks_sha256 if tasks_sha256 is not None
+                         else tasks_subset_sha256(spec["split"], task_set_of(spec))),
+        "run_order": {"seed": RUN_ORDER_SEED, "rule": RUN_ORDER_RULE},
         "generator_git_commit": git_commit if git_commit is not None else _git_commit(),
         "pins": pins if pins is not None else live_pins(None),
         "sealed": False, "n_runs": len(runs), "budget_usd_total": float(spec["budget_usd"]),
         "per_call_cap": None,  # no --max-budget-usd per call; budget_usd_total only stops the STARTING of runs
+        **({"gateway_models": recorded_models} if recorded_models else {}),
+        "effort_rule": {"rule": argv_mod.EFFORT_RULE,
+                        "levels": {k: list(v) for k, v in argv_mod.EFFORT_LEVELS_BY_PREFIX.items()},
+                        "used": used_effort},
         "counts": {"by_condition": dict(sorted(Counter(r["condition"] for r in runs).items())),
                    "by_class": dict(sorted(Counter(r["task_class"] for r in runs).items())),
                    "by_model": dict(sorted(Counter(r["model"] for r in runs).items())),
@@ -274,11 +386,34 @@ def build_plan(tasks: list[dict], spec: dict, *, pins: dict | None = None, creat
 # ------------------------------------------------------------------ building from the flags of a CLI
 # `tsbench plan build` and the flags form of `tsbench run` both go through these four functions, so a flag is checked
 # in one place and one message.
-def require_preregistration(split: str, doi: str | None) -> None:
-    """A confirmatory split needs the DOI of the deposited preregistration. Raises PlanError."""
+def require_preregistration(split: str, doi: str | None, conditions=()) -> None:
+    """A confirmatory split needs the DOI of the deposited preregistration (the whole value a DOI, `is_doi`), and a
+    confirmatory or preregistered plan holds no exploratory condition (C_named). Raises PlanError."""
+    from tsbench.conditions import EXPLORATORY_CONDITIONS
+
+    exploratory = list(dict.fromkeys(c for c in conditions if c in EXPLORATORY_CONDITIONS))
+    if (doi or split == "confirmatory") and exploratory:
+        raise PlanError("a preregistered plan holds no exploratory condition: " + ", ".join(exploratory))
     if split == "confirmatory" and not is_doi(doi):
         raise PlanError("--split confirmatory needs --i-have-preregistered <DOI> (the preregistration must be "
                         "deposited before any model sees the confirmatory tasks)")
+
+
+def check_sealed_plan(sealed_path, clear: Plan, doi: str) -> Plan:
+    """The sealed header deposited with the preregistration (`sealed_path`) against the clear plan a confirmatory run
+    executes: it must be a sealed plan, name the preregistration `doi` (`preregistration_doi`, written by `plan build
+    --i-have-preregistered`) and carry the plan_id recomputed from the clear plan's run records. Returns the sealed
+    plan; raises PlanError naming the first difference."""
+    sealed = load_plan(sealed_path)
+    if not sealed.header["sealed"]:
+        raise PlanError(f"--sealed-plan {sealed_path} is not a sealed plan")
+    named = sealed.header.get("preregistration_doi")
+    if named != doi:
+        raise PlanError(f"the sealed plan names the preregistration {named}, --i-have-preregistered gives {doi}")
+    computed = plan_id_of(clear.runs)
+    if sealed.plan_id != computed:
+        raise PlanError(f"the sealed plan has plan_id {sealed.plan_id}, the clear plan's run records give {computed}")
+    return sealed
 
 
 def _flag_list(text: str, flag: str, *, upper: bool = False) -> list[str]:
@@ -290,7 +425,8 @@ def _flag_list(text: str, flag: str, *, upper: bool = False) -> list[str]:
 
 def spec_from_flags(*, split: str, models: str, conditions: str, efforts: str, k: int, budget_usd: float,
                     limit: int | None = None, system_prompt_file: str = DEFAULT_SYSTEM_PROMPT,
-                    gateway: bool = False, k_from: int | None = None, stage: str | None = None) -> dict:
+                    gateway: bool = False, k_from: int | None = None, stage: str | None = None,
+                    task_set: str = "v2") -> dict:
     """The spec of a plan from the text of the CLI flags (`models`, `conditions` and `efforts` are comma lists),
     checked flag by flag. Raises PlanError naming the flag. Reads nothing: no task, no environment."""
     from tsbench import conditions as cond_mod
@@ -300,7 +436,9 @@ def spec_from_flags(*, split: str, models: str, conditions: str, efforts: str, k
         why = argv_mod.validate_model_id(m, gateway)
         if why:
             raise PlanError(why)
-    cond_keys = _flag_list(conditions, "--conditions", upper=True)
+    from tsbench import conditions as cond_table
+    known = {k.upper(): k for k in cond_table.CONDITIONS}  # a, b, c and c_named in any case
+    cond_keys = [known.get(c, c) for c in _flag_list(conditions, "--conditions", upper=True)]
     for c in cond_keys:
         try:
             cond_mod.get(c)
@@ -320,7 +458,17 @@ def spec_from_flags(*, split: str, models: str, conditions: str, efforts: str, k
         spec["k_from"] = k_from
     if stage:
         spec["stage"] = stage
+    from tsbench.tasks import VERSIONS
+    if task_set not in VERSIONS:
+        raise PlanError(f"--task-set must be one of {', '.join(VERSIONS)}")
+    if task_set != "v2":  # a v2 spec has no field, so the plan id of a Study 1 plan stays what it was
+        spec["task_set"] = task_set
     return spec
+
+
+def task_set_of(spec: dict) -> str:
+    """The task-set version of a plan spec: `task_set`, or v2 when the spec has none (every Study 1 plan)."""
+    return spec.get("task_set", "v2")
 
 
 def b_stack_digest(conds: list[str], split: str, b_venv: str | None, warn=None) -> str | None:
@@ -340,12 +488,13 @@ def b_stack_digest(conds: list[str], split: str, b_venv: str | None, warn=None) 
 
 
 def build_from_spec(spec: dict, *, b_venv: str | None, claude_cli_version: str | None, task_classes=(), task_ids=(),
-                    warn=None) -> Plan:
+                    warn=None, gateway_models: dict | None = None) -> Plan:
     """Select the tasks of the spec, pin the environment and expand the plan. `task_classes` and `task_ids` narrow the
     split before `spec["limit"]` is applied. Raises PlanError, or `b_stack.BStackError` for a bad `b_venv`."""
     from tsbench.tasks import load
     digest = b_stack_digest(spec["conditions"], spec["split"], b_venv, warn)  # before any task is read
-    tasks = load(spec["split"])
+    version = task_set_of(spec)
+    tasks = load(spec["split"]) if version == "v2" else load(spec["split"], version)  # v2: the Study 1 call
     if task_classes:
         tasks = [t for t in tasks if t["class"] in task_classes]
     if task_ids:
@@ -360,7 +509,7 @@ def build_from_spec(spec: dict, *, b_venv: str | None, claude_cli_version: str |
     if not tasks:
         raise PlanError(f"no tasks in split {spec['split']!r}")
     pins = live_pins(claude_cli_version, b_stack_sha256=digest, b_venv=b_venv)
-    return build_plan(tasks, spec, pins=pins)
+    return build_plan(tasks, spec, pins=pins, gateway_models=gateway_models)
 
 
 # ------------------------------------------------------------------ validating and loading
@@ -468,6 +617,8 @@ def render_markdown(plan: Plan) -> str:
            f"- split: {spec['split']}, runs: {h['n_runs']}, budget: USD {h['budget_usd_total']}",
            f"- models: {', '.join(spec['models'])}",
            f"- conditions: {', '.join(spec['conditions'])}; efforts: {', '.join(spec['efforts'])}; k = {spec['k']}",
+           *[f"- effort sent: {m} {req} -> {used}" for m, by in (h.get("effort_rule") or {}).get("used", {}).items()
+             for req, used in by.items() if req != used],
            f"- tasks sha256 ({spec['split']}): `{h['tasks_sha256']}`",
            "- pins: " + ", ".join(f"{k}={v}" for k, v in h["pins"].items() if k in ("claude_cli_version",
                                                                                       "tanabesugano", "python")),

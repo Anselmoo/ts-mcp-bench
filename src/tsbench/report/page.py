@@ -30,7 +30,7 @@ from collections.abc import Iterable, Sequence
 import jinja2
 from markupsafe import Markup
 
-from tsbench.core import intervals
+from tsbench.report.base import share_bounds
 from tsbench.report.svg.base import fixed, plural, round_half_up
 
 __all__ = ["CATEGORY_TEXT", "COND_LABEL", "COND_NAMES", "CSP", "ENV", "FLAG_TEXT", "MIN_SHARE_RUNS",
@@ -92,6 +92,8 @@ CATEGORY_TEXT = {
     "wrong_c": "only C is outside the tolerance",
     "wrong_multiple": "two or more required parameters are outside the tolerance",
     "wrong_items": "items of a curve, batch, pairing or diagram answer are outside the tolerance",
+    "no_point_error": "a v3 answer that is wrong where no point error exists: \"undetermined\" or no value for a "
+                      "determined parameter, a value for an undetermined one, an interval or a series",
 }
 
 # Flags of a run: a B run that ran no code, a C run that made no TS-MCP call. The runner records them in MANIFEST.json
@@ -230,14 +232,19 @@ def task_pairs(runs: Iterable[tuple[str, bool]]) -> list[tuple[int, int]]:
     return [(c, n) for _, (c, n) in sorted(acc.items())]
 
 
+EXACT_AT_BOUNDARY = "exact (Clopper-Pearson) over runs: every run correct or every run wrong"
+
+
 def share_interval(tasks: Sequence[tuple[int, int]]) -> tuple[float, float] | None:
     """The 95 % interval of the share correct in percent: the task-clustered bootstrap (`core.intervals`), tasks
     resampled with their runs kept together. `tasks` holds (correct runs, evaluable runs) per task. None without
-    runs."""
+    runs. When every run is correct (or every run wrong) every resample gives the same share and the bootstrap
+    collapses to one point; the interval is then the exact Clopper-Pearson interval over the runs
+    (`EXACT_AT_BOUNDARY`, `base.share_bounds`)."""
     tasks = [(c, n) for c, n in tasks if n > 0]
     if not tasks:
         return None
-    lo, hi = intervals.cluster_bootstrap([c for c, _ in tasks], [n for _, n in tasks])
+    lo, hi, _ = share_bounds([c for c, _ in tasks], [n for _, n in tasks])
     return None if math.isnan(lo) or math.isnan(hi) else (100 * lo, 100 * hi)
 
 
@@ -256,10 +263,12 @@ def rate_row(label: str, cond: str, counts: dict, n_eval: int, n_total: int,
     elif few or ci is None:
         tip = f"{label}: {c} of {n_eval} correct; {few_text(n_eval)}"
     else:
+        how = EXACT_AT_BOUNDARY if c in (0, n_eval) else "tasks resampled"
         tip = (f"{label}: {c} of {n_eval} correct ({round_half_up(p)} %), 95 % interval "
-               f"{round_half_up(ci[0])} to {round_half_up(ci[1])} %, tasks resampled")
+               f"{round_half_up(ci[0])} to {round_half_up(ci[1])} %, {how}")
     return {"label": label, "cond": cond, "correct": c, "n_eval": n_eval, "total": n_total, "p": p, "few": few,
             "lo": ci[0] if ci else None, "hi": ci[1] if ci else None, "tip": tip,
+            "exact": bool(ci) and c in (0, n_eval),
             "seg": [[k, counts.get(k, 0), STATUS_TEXT[k]] for k in SEG_KEYS]}
 
 

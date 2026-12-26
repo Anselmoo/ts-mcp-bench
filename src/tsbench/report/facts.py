@@ -33,6 +33,7 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import Any
 
 from tsbench.conditions import gateway_label
+from tsbench.core.util import is_probe_folder
 from tsbench.report import dashboard, literature, quality, science, taskview
 from tsbench.report.base import as_number, as_run_sets, is_true, median, share, solved
 from tsbench.report.svg.base import fixed, round_half_up
@@ -51,7 +52,7 @@ TOOL_PREFIX = "mcp__tanabesugano__"
 STRUCTURED = "StructuredOutput"
 COLLAPSE_AFTER = 12  # a folder with more files than this is one row of the file tree
 
-# The outcome categories of the report: the fifteen of `score.taxonomy` folded into seven, in the order of the table.
+# The outcome categories of the report: the sixteen of `score.taxonomy` folded into seven, in the order of the table.
 CATEGORIES = [("correct", "correct"), ("gross", "gross error"), ("several", "several parameters wrong"),
               ("items", "items wrong"), ("dq", "Dq wrong"), ("bc", "B or C wrong"),
               ("limit", "limit missed / false refusal")]
@@ -59,6 +60,7 @@ OVERFLOW = ("overflow", "context overflow")
 OTHER = ("other", "no valid answer")
 EXTRA = [OVERFLOW, OTHER]  # more categories, each only when a run has one
 FOLD = {"correct": "correct", "gross_error": "gross", "wrong_multiple": "several", "wrong_items": "items",
+        "no_point_error": "items",
         "wrong_dq": "dq", "wrong_b": "bc", "wrong_c": "bc", "missed_limit": "limit", "false_refusal": "limit",
         "context_overflow": "overflow"}
 
@@ -138,7 +140,7 @@ def benchmarks(run_sets: Sequence[RunSet | pathlib.Path | str], out: pathlib.Pat
 def _collect(run_sets: Sequence[RunSet | pathlib.Path | str], out: pathlib.Path | str,
              reader: TranscriptCache | None, split: str) -> dict:
     """`dashboard.collect` over the tasks of `split`, with the split kept as `data["split"]`."""
-    return {**dashboard.collect(run_sets, out, dashboard.load_tasks(split), reader=reader), "split": split}
+    return {**dashboard.collect(run_sets, out, dashboard.load_tasks(split, run_sets), reader=reader), "split": split}
 
 
 def _benchmarks(data: dict, paths: dict[str, pathlib.Path], reader: TranscriptCache | None = None) -> dict[str, dict]:
@@ -986,13 +988,13 @@ def _schedule(sets: list[RunSet], mans: list[dict], keep: Collection[tuple[str, 
     list prices, so its cost is no real cost. With `keep` only the runs of that set; a sidecar without a model field
     takes the model of `keep` when it names one model, and is left out otherwise. Without `keep` the model of such a
     sidecar is None."""
-    tasks = dashboard.load_tasks(split)
+    tasks = dashboard.load_tasks(split, sets)
     named = {key[0] for key in keep} if keep is not None else set()
     only = next(iter(named)) if len(named) == 1 else None
     runs = []
     for rs in sets:
         for f in sorted(rs.path.rglob("*.meta.json")):
-            if "_sandbox_probe" in f.parts or "views" in f.parts or ".attempt" in f.name:
+            if any(is_probe_folder(x) for x in f.parts) or "views" in f.parts or ".attempt" in f.name:
                 continue
             m = _read_json(f)
             model = m.get("model") or only

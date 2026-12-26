@@ -31,7 +31,7 @@ import pathlib
 import statistics
 
 from tsbench.core.api_errors import is_context_overflow
-from tsbench.report import page
+from tsbench.report import page, prereg
 from tsbench.report.base import (
     HARNESS,
     as_bool,
@@ -42,6 +42,7 @@ from tsbench.report.base import (
     median,
     model_key,
     not_evaluable,
+    tasks_of_runs,
 )
 from tsbench.report.svg.base import round_half_up
 from tsbench.score.run_sets import run_sets_in
@@ -148,10 +149,10 @@ def score_in_memory(files, tasks: dict):
     return rows, results
 
 
-def check_task_set(run_set_path: pathlib.Path, tasks: dict) -> None:
+def check_task_set(run_set_path: pathlib.Path, tasks: dict, version: str = "v2") -> None:
     """Raises ValueError for a run set made with another task set (tsbench.score.score.check_runs_match)."""
     from tsbench.score.score import check_runs_match
-    check_runs_match(run_set_path, tasks, "v2", "pilot")
+    check_runs_match(run_set_path, tasks, version, "pilot")
 
 
 def collect(run_sets, out_path=None) -> dict:
@@ -162,12 +163,17 @@ def collect(run_sets, out_path=None) -> dict:
     planned: dict = {}
     costs: dict = {}
     recorded: dict = {}
+    from tsbench.score.score import task_set_of_runs
     sets = as_run_sets(run_sets)
-    tasks = load_tasks()
+    versions = sorted({task_set_of_runs(rs.path) for rs in sets})
+    version = versions[0] if len(versions) == 1 else "v2"  # one comparison, one task set
+    if len(versions) > 1:
+        notes.append(f"run sets of task sets {', '.join(versions)}: only the v2 ones are shown")
+    tasks = load_tasks() if version == "v2" else tasks_of_runs(sets[0].path)
     for rs in sets:
         d = rs.path
         try:
-            check_task_set(d, tasks)
+            check_task_set(d, tasks, version)
         except Exception as exc:  # noqa: BLE001 - a run set of another task set is not shown
             notes.append(f"{rs.name}: not shown, made with another task set ({type(exc).__name__})")
             continue
@@ -210,7 +216,8 @@ def collect(run_sets, out_path=None) -> dict:
             recorded[rs.name] = (float(man["total_cost_usd"]), not all(is_claude(m) for m in models))
     return {"run_sets": [{"name": rs.name, "title": rs.title} for rs in sets], "runs": runs, "planned": planned,
             "costs": costs, "recorded": recorded, "notes": notes, "date": datetime.date.today().isoformat(),
-            "tasks": list(tasks.values()), "examples": pick_examples(runs, tasks)}
+            "tasks": list(tasks.values()), "examples": pick_examples(runs, tasks),
+            "families": prereg.families(sets)}
 
 
 def run_sets_of(data: dict) -> list[dict]:
@@ -314,21 +321,35 @@ def _direction(change: float, what: str, fewer: str = "fewer", than: str | None 
     return shown + (f" than {than}" if than else "")
 
 
-def sentences(runs) -> list[str]:
-    """Three sentences computed from the runs (no fixed numbers)."""
-    out = []
+DESCRIPTIVE_CLASSES = ("K5_undetermined",)  # Study 2: descriptive only, never pooled into the headline bullets
+
+
+def _shares_text(runs) -> str:
+    """'Haiku 81 % against A 40 %, B 60 %; ...' (C first), or '' when no model has an evaluable C run."""
     parts = []
     for m, a in per_model_accuracy(runs).items():
         if a["C"] is None:
             continue
         others = ", ".join(f"{k} {_pct(a[k])}" for k in ("A", "B") if a[k] is not None)
         parts.append(f"{display_model(m)} {_pct(a['C'])}" + (f" against {others}" if others else ""))
-    if parts:
-        out.append("Share of evaluable runs answered correctly with TS-MCP (C): " + "; ".join(parts) + ".")
-    else:
-        out.append("There are no evaluable runs of condition C yet.")
+    return "; ".join(parts)
 
-    gaps = class_gaps(runs)
+
+def sentences(runs) -> list[str]:
+    """Three sentences computed from the runs (no fixed numbers), and a fourth for K5 runs when there are any. The
+    three leave K5 (Study 2, descriptive only, in no test) out, as the dashboard tiles and the headline figure do; the
+    K5 sentence shows it apart."""
+    descriptive = [r for r in runs if r["cls"] in DESCRIPTIVE_CLASSES]
+    headline = [r for r in runs if r["cls"] not in DESCRIPTIVE_CLASSES]
+    out = []
+    shares = _shares_text(headline)
+    if shares:
+        out.append("Share of evaluable runs answered correctly with TS-MCP (C)"
+                   + (", K5 left out" if descriptive else "") + ": " + shares + ".")
+    else:
+        out.append("There are no evaluable runs of condition C" + (" outside K5" if descriptive else "") + " yet.")
+
+    gaps = class_gaps(headline)
     if gaps:
         g = max(gaps, key=lambda x: (x["gap"], x["cls"]))
         out.append(f"The largest difference between C and the higher of A and B is in the class “{g['cls']}”: C "
@@ -337,7 +358,7 @@ def sentences(runs) -> list[str]:
     else:
         out.append("A comparison per task class is not possible yet: there are no evaluable runs.")
 
-    eff = {m: e for m, e in efficiency(runs).items() if e.get("C")}
+    eff = {m: e for m, e in efficiency(headline).items() if e.get("C")}
     seg = []
     for ref in ("B", "A"):
         tok = [x for x in (_change(e["C"][0], (e.get(ref) or (None, None))[0]) for e in eff.values()) if x is not None]
@@ -350,6 +371,10 @@ def sentences(runs) -> list[str]:
         out.append("In the median over the models, C needs " + "; ".join(seg) + ".")
     else:
         out.append("Tokens and time cannot be compared yet: runs of a comparison condition are missing.")
+    if descriptive:
+        k5 = _shares_text(descriptive)
+        out.append(f"K5 (descriptive only, in no test; {page.plural(len(descriptive), 'run')}): "
+                   + (f"share correct with C {k5}." if k5 else "no evaluable run of condition C yet."))
     return out
 
 
@@ -550,7 +575,8 @@ def _rate_figure(cnts: dict, title: str, tasks: dict) -> dict:
         else:
             core = (
                 f"{r['correct']} of {r['n_eval']} correct ({_decimal(r['p'], 0)} %; "
-                f"95 % interval {_decimal(r['lo'], 0)} to {_decimal(r['hi'], 0)} %)"
+                f"95 % interval {_decimal(r['lo'], 0)} to {_decimal(r['hi'], 0)} %"
+                + ("; exact over runs, every run the same)" if r.get("exact") else ")")
             )
         entries.append({"label": page.COND_LABEL[r["cond"]], "core": core, "chips": _status_chips(cnts[r["cond"]])})
     alt = f"{title}: share of correct answers with 95 % interval and number of runs per outcome, conditions A, B, C"
@@ -921,7 +947,7 @@ def context(data: dict) -> dict:
     strings, numbers, lists and dicts only, no HTML. A section without content is None."""
     return {"title": TITLE, "header": _header(data), "sentences": sentences(data["runs"]), "rules": _rules(data),
             "verdict": _verdict(data), "heatmap": _heatmap(data), "costs": _costs(data), "reasons": _reasons(data),
-            "not_evaluable": _not_evaluable(data)}
+            "not_evaluable": _not_evaluable(data), "families": data.get("families") or []}
 
 
 def build_html(data: dict) -> str:

@@ -52,21 +52,48 @@ def manifest(out):
     return json.loads((pathlib.Path(out) / "MANIFEST.json").read_text(encoding="utf-8"))
 
 
+def sealed_args(plan, folder, doi="10.1234/x") -> list[str]:
+    """`--i-have-preregistered` and `--sealed-plan` for a confirmatory run of `plan`: the sealed header, naming the
+    DOI, written to `folder` as the preregistration deposits it."""
+    plan.header["preregistration_doi"] = doi
+    folder = pathlib.Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    P.write_sealed(plan, folder / P.SEALED_NAME)
+    costs = folder / "costs"  # earlier costs of every model x condition: the reserve source a confirmatory run needs
+    costs.mkdir(exist_ok=True)
+    cells = sorted({(r["model"], r["condition"]) for r in plan.runs})
+    (costs / "scores.csv").write_text("model,condition,class,cost_usd\n" + "".join(
+        f"{m},{c},any,0.001\n" for m, c in cells), encoding="utf-8")
+    return ["--i-have-preregistered", doi, "--sealed-plan", str(folder / P.SEALED_NAME), "--cost-samples", str(costs)]
+
+
 # ------------------------------------------------------------------ determinism and hash
 def test_build_is_deterministic_and_complete():
     a, b = build(), build()
     assert a.text() == b.text()
     assert a.header["n_runs"] == len(a.runs) == 2 * 2 * 3
-    assert a.runs[0]["run_id"] == runner.run_id_of(HAIKU, "A", "medium", load("pilot")[0]["id"], 1)
+    first = P.condition_order(["A", "B", "C"], 1, load("pilot")[0]["id"], HAIKU, "medium")[0]
+    assert a.runs[0]["run_id"] == runner.run_id_of(HAIKU, first, "medium", load("pilot")[0]["id"], 1)
     for r in a.runs:
         assert r["prompt_sha256"] == hashlib.sha256(r["prompt"].encode()).hexdigest()
         assert r["system_prompt_text"].startswith("You answer questions")
         assert "{SETTINGS}" in r["argv_template"] or r["condition"] != "B"
         assert r["argv_template"][0] == "{CLAUDE}" and "--max-budget-usd" not in r["argv_template"]
-        assert r["max_turns"] == {"A": 15, "B": 40, "C": 25}[r["condition"]]
+        assert r["max_turns"] == 40  # Study 2: one limit for A, B and C
         assert r["argv_template"][r["argv_template"].index("--max-turns") + 1] == str(r["max_turns"])
         assert r["disallowed_tools"] == []
     assert a.header["per_call_cap"] is None
+
+
+def test_every_run_record_carries_the_wall_limit_of_1800_s_for_a_b_and_c():
+    """Study 2: one wall limit of 1800 s for A, B and C (MAX_TURNS stays 40), written into every run record so that
+    the run and its sidecar can say which limit applied.
+    Observed red against 5a32515: KeyError: 'wall_timeout_s'."""
+    plan = P.build_plan(load("pilot")[:1], spec(conditions=["A", "B", "C"]))
+    assert {r["condition"] for r in plan.runs} == {"A", "B", "C"}
+    for r in plan.runs:
+        assert r["wall_timeout_s"] == 1800 and r["max_turns"] == 40
+    assert P.validate_lines(plan.text().splitlines()) == []
 
 
 def test_plan_id_ignores_time_order_and_pins_but_not_content():
@@ -189,14 +216,43 @@ def test_cli_build_rejects_bad_model(tmp_path):
 
 # ------------------------------------------------------------------ run order
 def test_plan_order_is_k_task_model_effort_condition():
-    """The documented order: repetition outermost, then task, model, effort, condition. A budget or quota stop then
-    leaves a balanced partial matrix, never whole models unrun."""
+    """The documented order: repetition outermost, then task, model, effort, and inside that block the conditions in
+    their seeded order (`P.condition_order`). A budget or quota stop then leaves a balanced partial matrix, never
+    whole models unrun."""
     tasks = load("pilot")[:2]
     models, efforts, conds = ["claude-haiku-5-5", "claude-sonnet-5-5"], ["low", "high"], ["C", "B"]
     plan = P.build_plan(tasks, spec(models=models, efforts=efforts, conditions=conds, k=2), created_utc=FIXED_TIME)
-    want = [(k, t["id"], m, e, c) for k in (1, 2) for t in tasks for m in models for e in efforts for c in conds]
+    want = [(k, t["id"], m, e, c) for k in (1, 2) for t in tasks for m in models for e in efforts
+            for c in P.condition_order(conds, k, t["id"], m, e)]
     assert [(r["k"], r["task_id"], r["model"], r["effort"], r["condition"]) for r in plan.runs] == want
     assert len(want) == 32
+
+
+def test_a_built_plan_is_in_its_seeded_order():
+    plan = P.build_plan(load("pilot")[:2], spec(models=[HAIKU, OPUS], k=2), created_utc=FIXED_TIME)
+    assert P.run_order_problem(plan) is None
+    legacy = P.Plan({k: v for k, v in plan.header.items() if k != "run_order"}, list(reversed(plan.runs)))
+    assert P.run_order_problem(legacy) is None  # a plan from before the seeded order: nothing to compare
+
+
+def test_the_runner_refuses_a_plan_file_resorted_out_of_its_seeded_order(tmp_path, capsys):
+    """The plan_id is taken over the records in run_id order, so a file re-sorted to all A, then all B, then all C
+    validates with the same plan_id; the runner recomputes the order from the seed and the block keys and refuses it.
+    Red before the fix: the runner executed the file in its order ("Failed: DID NOT RAISE SystemExit")."""
+    plan = P.build_plan(load("pilot")[:2], spec(models=[HAIKU], limit=2), created_utc=FIXED_TIME)
+    resorted = sorted(plan.runs, key=lambda r: (r["condition"], r["k"], r["task_id"]))
+    path = tmp_path / "plan.jsonl"
+    P.write_plan(P.Plan(plan.header, resorted), path, markdown=False)
+    assert P.validate_lines(path.read_text(encoding="utf-8").splitlines()) == []
+    assert P.load_plan(path).plan_id == plan.plan_id
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit) as e:
+        runner.main(["--plan", str(path), "--out", str(out), "--dry-run"])
+    assert e.value.code == 2 and not out.exists()
+    want = P.run_order_problem(P.Plan(plan.header, resorted))
+    assert want is not None and want.startswith("the run records are not in the seeded order of the header (seed "
+                                                f"{P.RUN_ORDER_SEED}): position ")
+    assert capsys.readouterr().err == f"runner: {want}\n"
 
 
 # ------------------------------------------------------------------ flags form == plan path
@@ -204,7 +260,8 @@ def test_the_flags_form_writes_the_plan_and_the_planned_transcripts(tmp_path):
     out = tmp_path / "runs"
     assert runner.main(dry_args(out, k=2)) == 0
     tasks = load("pilot")[:2]
-    order = [(k, t["id"], c) for k in (1, 2) for t in tasks for c in ("A", "B", "C")]
+    order = [(k, t["id"], c) for k in (1, 2) for t in tasks
+             for c in P.condition_order(["A", "B", "C"], k, t["id"], HAIKU, "medium")]
     expected = [runner.transcript_path(out, HAIKU, c, "medium", tid, k) for k, tid, c in order]
     assert all(p.exists() for p in expected)
     assert sorted(p.relative_to(out).as_posix() for p in out.glob("*/*/*/*.jsonl")) == sorted(
@@ -213,7 +270,7 @@ def test_the_flags_form_writes_the_plan_and_the_planned_transcripts(tmp_path):
     assert [r["run_id"] for r in plan.runs] == [runner.run_id_of(HAIKU, c, "medium", tid, k) for k, tid, c in order]
     assert (out / "plan.md").exists() and (out / "plan.sha256").exists()
     m = manifest(out)
-    assert m["schema"] == 2 and m["plan_id"] == plan.plan_id and m["plan_sha256"] == plan.sha256
+    assert m["schema"] == 3 and m["plan_id"] == plan.plan_id and m["plan_sha256"] == plan.sha256
     assert m["pin_drift"] == [] and m["tasks_sha256"] == plan.header["tasks_sha256"]
     assert set(m["transcripts"]) == {r["run_id"] for r in plan.runs}
     meta = json.loads(next(out.glob("*/A/medium/*.meta.json")).read_text(encoding="utf-8"))
@@ -313,11 +370,13 @@ def test_pin_drift_is_recorded_for_pilot_and_aborts_confirmatory(tmp_path, capsy
                         created_utc=FIXED_TIME, tasks_sha256=None)
     conf = P.Plan({**conf.header, "pins": {**conf.header["pins"], "tanabesugano": "1.0.0"}}, conf.runs)
     cpath = tmp_path / "conf" / "plan.jsonl"
+    extra = sealed_args(conf, tmp_path / "deposit")
     P.write_plan(conf, cpath, markdown=False)
     cout = tmp_path / "conf-out"
     with pytest.raises(SystemExit) as e:
-        runner.main(["--plan", str(cpath), "--out", str(cout), "--dry-run", "--i-have-preregistered", "10.1234/x"])
+        runner.main(["--plan", str(cpath), "--out", str(cout), "--dry-run", *extra])
     assert e.value.code == 2 and not list(cout.glob("*/*/*/*.jsonl"))
+    assert "pinned environment drifted" in capsys.readouterr().err
 
 
 def test_edited_system_prompt_file_counts_as_drift():
@@ -371,10 +430,10 @@ def test_runner_refuses_a_sealed_plan(tmp_path):
 def test_confirmatory_run_writes_only_a_sealed_header(tmp_path):
     plan = confirmatory_plan()
     path = tmp_path / "clear" / "plan.jsonl"
+    extra = sealed_args(plan, tmp_path / "deposit")
     P.write_plan(plan, path, markdown=False)
     out = tmp_path / "out"
-    assert runner.main(["--plan", str(path), "--out", str(out), "--dry-run",
-                        "--i-have-preregistered", "10.1234/x"]) == 0
+    assert runner.main(["--plan", str(path), "--out", str(out), "--dry-run", *extra]) == 0
     assert not (out / "plan.jsonl").exists() and not (out / "plan.md").exists()
     sealed = (out / P.SEALED_NAME).read_text(encoding="utf-8")
     assert all(r["prompt"] not in sealed for r in plan.runs)
@@ -511,10 +570,10 @@ def test_a_changed_stack_is_pin_drift_for_pilot_and_aborts_confirmatory(tmp_path
     conf = P.build_plan(tasks, spec(split="confirmatory", models=[HAIKU], limit=1),
                         pins=P.live_pins(None, b_stack_sha256=DIGEST), created_utc=FIXED_TIME, tasks_sha256=None)
     cpath = tmp_path / "conf" / "plan.jsonl"
+    extra = sealed_args(conf, tmp_path / "deposit")
     P.write_plan(conf, cpath, markdown=False)
     with pytest.raises(SystemExit) as e:
-        runner.main(["--plan", str(cpath), "--out", str(tmp_path / "cout"), "--dry-run",
-                     "--i-have-preregistered", "10.1234/x"])
+        runner.main(["--plan", str(cpath), "--out", str(tmp_path / "cout"), "--dry-run", *extra])
     assert e.value.code == 2
     assert "b_stack_sha256" in capsys.readouterr().err
 
@@ -586,8 +645,9 @@ def test_the_two_stage_design_runs_and_tests_every_family_at_k3(tmp_path):
         runs = P.load_plan(plan).runs
         assert len(runs) == 2 * 3 * len(conds.split(",")) * 3
         assert [r["k"] for r in runs] == sorted(r["k"] for r in runs)  # layer by layer
-        if name == "1":  # inside every layer and task: C directly before B, so C and B are not separated in time
-            assert [r["condition"] for r in runs] == ["C", "B"] * (len(runs) // 2)
+        if name == "1":  # inside every layer and task C and B run next to each other, so they are not separated in time
+            assert all(sorted((runs[i]["condition"], runs[i + 1]["condition"])) == ["B", "C"]
+                       for i in range(0, len(runs), 2))
         out = tmp_path / f"stage{name}" / "runs"
         assert runner.main(["--plan", str(plan), "--out", str(out), "--dry-run"]) == 0
         score_dir(out, "pilot")
@@ -658,7 +718,7 @@ def flags(**kw):
 
 
 def test_build_plan_raises_a_plan_error_for_an_unknown_condition():
-    with pytest.raises(P.PlanError, match=r"^unknown condition 'Z'; choose from \['A', 'B', 'C'\]$"):
+    with pytest.raises(P.PlanError, match=r"^unknown condition 'Z'; choose from \['A', 'B', 'C', 'C_named'\]$"):
         P.build_plan(load("pilot")[:1], spec(conditions=["A", "Z"]))
 
 
@@ -676,7 +736,7 @@ def test_spec_from_flags_parses_the_comma_lists_into_the_spec():
     ({"models": "haiku"}, "'haiku' is an alias; give the full model id (e.g. claude-haiku-5-5)"),
     ({"conditions": ","}, "--conditions must be a non-empty list without duplicates"),
     ({"conditions": "a,A"}, "--conditions must be a non-empty list without duplicates"),
-    ({"conditions": "A,Z"}, "unknown condition 'Z'; choose from ['A', 'B', 'C']"),
+    ({"conditions": "A,Z"}, "unknown condition 'Z'; choose from ['A', 'B', 'C', 'C_named']"),
     ({"efforts": " "}, "--effort must be a non-empty list without duplicates"),
     ({"k": 0}, "--k must be >= 1"),
     ({"limit": 0}, "--limit must be >= 1"),
@@ -743,3 +803,25 @@ def test_build_from_spec_selects_the_tasks_and_names_what_is_wrong(monkeypatch):
 
 def test_the_answer_formats_table_names_the_fit_format():
     assert P.ANSWER_FORMATS["fit"] == "contract_answer_v1"
+
+
+def test_the_conditions_run_in_a_seeded_order_inside_each_task_and_model_block():
+    """Within every block of k, task, model and effort the plan holds A, B and C once each, in an order drawn from a
+    fixed seed (the same on every build), so that no condition always runs first. Blocks stay contiguous (a budget
+    stop leaves a balanced matrix), the header names the seed, and the plan_id, which sorts the run records by run_id,
+    does not change.
+    The two builds are compared by run records and plan_id, not by text: the header holds created_utc, which can
+    differ by a second between the two calls.
+    Observed red against c5a9727: AssertionError: assert {('A', 'B', 'C')} != {('A', 'B', 'C')}."""
+    tasks = load("pilot")[:6]
+    a = P.build_plan(tasks, spec(limit=None, models=[HAIKU, OPUS]))
+    b = P.build_plan(tasks, spec(limit=None, models=[HAIKU, OPUS]))
+    assert a.runs == b.runs and a.plan_id == b.plan_id
+    blocks = [tuple(r["condition"] for r in a.runs[i:i + 3]) for i in range(0, len(a.runs), 3)]
+    keys = [{(r["k"], r["task_id"], r["model"], r["effort"]) for r in a.runs[i:i + 3]}
+            for i in range(0, len(a.runs), 3)]
+    assert all(len(k) == 1 for k in keys) and all(sorted(bl) == ["A", "B", "C"] for bl in blocks)
+    assert set(blocks) != {("A", "B", "C")}
+    assert a.header["run_order"]["seed"] == P.RUN_ORDER_SEED
+    plain = sorted(a.runs, key=lambda r: (r["k"], r["task_id"], r["model"], r["effort"], r["condition"]))
+    assert P.plan_id_of(plain) == a.plan_id

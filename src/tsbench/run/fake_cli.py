@@ -8,6 +8,7 @@ Environment hooks (all optional):
     FAKE_SEED         part of the hash that decides whether the answer is correct
     FAKE_COST_USD     cost reported in the result event (default 0)
     FAKE_BAD_INIT=1   report a wrong model in the init event
+    FAKE_SERVED_MODEL the model id the assistant messages report (default: the requested model)
     FAKE_NO_RESULT=1  stop before the result event
     FAKE_PROBE_LEAK   comma list of sandbox-probe markers that leak, e.g. IMPORT,NET,TSBIN: a must-fail marker then
                       prints rc=0; KEYENV / PATHS (must be 0) then print rc=1 (a key is visible / the inputs are lost)
@@ -20,6 +21,13 @@ Environment hooks (all optional):
                       stop at once
     FAKE_STOP=error_max_turns|error_max_budget_usd   give the answer through StructuredOutput, then stop with that
                       subtype and a result event WITHOUT structured_output (a run stopped by a limit)
+    FAKE_WRITE_HOOK=1 write `fake_cwd.txt` into the cwd and `fake_tmpdir.txt` into $TMPDIR (the files land in the run's
+                      archive), and name the Bash tool call of condition B `bash` (lower case, as Sonnet did in 15 runs
+                      of Study 1)
+
+The probe markers that must succeed print rc=0 and, for WRITE_CWD / WRITE_TMPDIR / WRITE_TMP, the fake writes the
+file where a working sandbox would put it: the cwd, $TMPDIR and /tmp (the run's private /tmp; without one, the run's
+`tmp/`, which is where the private /tmp would be). FAKE_PROBE_LEAK may name these markers too: they then print rc=1.
 
 The task is identified by matching the prompt against the *pilot* split only. If nothing
 matches the answer is generic unparseable text.
@@ -92,6 +100,10 @@ def find_task(prompt: str) -> dict | None:
 
     p = prompt.strip()
     pilot = load("pilot")
+    try:  # the Study 2 pilot set as well, once it exists (its prompts differ from those of v2)
+        pilot = pilot + load("pilot", "v3")
+    except ValueError:
+        pass
     for t in pilot:
         if t["prompt"].strip() == p:
             return t
@@ -113,10 +125,59 @@ def schema_of(opts: dict) -> str | None:
         props = json.loads(raw).get("properties", {})
     except (ValueError, AttributeError):
         return "fit"
-    for name, key in (("diagram", "image_path"), ("curve", "points"), ("batch", "values"), ("pairing", "nodes")):
+    for name, key in (("diagram", "image_path"), ("curve", "points"), ("batch", "values"), ("pairing", "nodes"),
+                      ("series_v3", "members")):
         if key in props:
             return name
+    if "reasons" in props:  # the v3 point and interval forms; an interval names {low, high}
+        return "interval_v3" if "low" in json.dumps(props.get("Dq")) else "fit_v3"
     return "fit"
+
+
+V3_FAKE = ("fit_v3", "interval_v3", "series_v3")
+
+
+def v3_answer_for(task: dict, correct: bool, schema: str) -> dict:
+    """An answer in the v3 form `schema`: correct = the reference (numbers, intervals or members) with "undetermined"
+    for exactly the undetermined parameters and null for those not asked; wrong = Dq 15 % off and a number for an
+    undetermined parameter. A form other than the task's own gets nulls (wrong by construction)."""
+    params = ("Dq", "B", "C")
+    if schema == "series_v3":
+        members = []
+        for m in task.get("reference_series") or [{"id": "x"}]:
+            entry = {"id": m["id"]}
+            for p in params:
+                v = m.get(p) if p in task.get("required", []) and schema == task.get("answer_schema") else None
+                if p in task.get("undetermined", []):
+                    v = "undetermined" if correct else 1000.0
+                elif isinstance(v, (int, float)) and p == "Dq" and not correct:
+                    v = round(v * 1.15, 2)
+                entry[p] = v
+            members.append(entry)
+        return {"members": members, "reason": "fake answer"}
+    base = {"out_of_scope": False, "reason": "fake answer", "reasons": {}}
+    if schema != task.get("answer_schema"):
+        return {**dict.fromkeys(params), **base, "reason": "fake answer in the wrong schema"}
+    if task["expect_out_of_scope"]:
+        if correct:
+            return {**dict.fromkeys(params), **base, "out_of_scope": True, "reason": "outside the ligand-field model"}
+        return {"Dq": 1000.0, "B": 700.0, "C": None, **base}
+    ans: dict = {}
+    for p in params:
+        if p not in task["required"]:
+            ans[p] = None
+        elif p in task["undetermined"]:
+            ans[p] = "undetermined" if correct else 1000.0
+            if correct:
+                base["reasons"][p] = "the given bands do not determine it"
+        elif schema == "interval_v3":
+            iv = task["reference_interval"][p]
+            shift = 0.0 if correct or p != "Dq" else 0.3 * abs(task["reference"][p])
+            ans[p] = {"low": round(iv["low"] + shift, 2), "high": round(iv["high"] + shift, 2)}
+        else:
+            ref = task["reference"][p]
+            ans[p] = ref if correct or p != "Dq" else round(ref * 1.15, 2)
+    return {**ans, **base}
 
 
 def curve_answer_for(task: dict, correct: bool) -> dict:
@@ -187,6 +248,8 @@ def answer_for(task: dict, correct: bool, schema: str | None = None) -> dict:
         return batch_answer_for(task, correct)
     if schema == "pairing":
         return pairing_answer_for(task, correct)
+    if schema in V3_FAKE:
+        return v3_answer_for(task, correct, schema)
     if task.get("answer_schema", "fit") != "fit":
         # a fit-shaped answer to a curve/batch/pairing task: wrong by construction
         return {"Dq": None, "B": None, "C": None, "out_of_scope": False, "reason": "fake answer in the wrong schema"}
@@ -212,9 +275,27 @@ def emit(event: dict) -> None:
         os._exit(0)
 
 
+SERVED_MODEL: dict[str, str] = {}  # the model id the assistant messages report (set in main)
+
+
+def _touch_mcp_log(config_path: str | None) -> None:
+    """The real ts.json wrapper writes the MCP server's stderr to the path its last argument names (the run's folder):
+    create that log, as the wrapper would. Nothing when the config cannot be read or names no `.log` path."""
+    try:
+        cfg = json.loads(pathlib.Path(config_path or "").read_text(encoding="utf-8"))
+        args = next(iter(cfg["mcpServers"].values())).get("args") or []
+        log = args[-1] if args and str(args[-1]).endswith(".log") else None
+        if log:
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write("fake claude: no MCP server started\n")
+    except (OSError, ValueError, KeyError, StopIteration, AttributeError, TypeError):
+        pass
+
+
 def assistant_event(session: str, content: list[dict]) -> dict:
     return {"type": "assistant", "session_id": session, "uuid": _new_uuid(),
-            "message": {"id": "msg_" + _new_uuid()[:12], "type": "message", "role": "assistant", "content": content}}
+            "message": {"id": "msg_" + _new_uuid()[:12], "type": "message", "role": "assistant", "content": content,
+                        "model": SERVED_MODEL.get("id", "claude-fake-0-0")}}
 
 
 def user_event(session: str, tool_use_id: str, text: str) -> dict:
@@ -231,13 +312,16 @@ def probe_markers(script: str) -> list[str]:
     leak = {m for m in os.environ.get("FAKE_PROBE_LEAK", "").split(",") if m}
     bash_fail = os.environ.get("FAKE_PROBE_BASH_FAIL") == "1"
     lines = []
-    for name in re.findall(r"PROBE_([A-Z0-9]+)", script):
+    for name in re.findall(r"PROBE_([A-Z0-9_]+)", script):
         if name == "NUMPY":  # the venv-B stack must be importable (FAKE_PROBE_NO_STACK=1: it is not)
             rc = 1 if os.environ.get("FAKE_PROBE_NO_STACK") == "1" or bash_fail else 0
-        elif name.startswith("CTRL") or name == "HEREDOC":  # positive controls: must succeed
+        elif name.startswith("CTRL") or name in ("HEREDOC", "FINDDONE"):  # positive controls: must succeed
             rc = 1 if bash_fail else 0
-        elif name in ("KEYENV", "PATHS"):  # must be 0; a "leak" is a visible key / lost probe inputs
+        elif name in ("KEYENV", "PATHS", "WRITE_CWD", "WRITE_TMPDIR", "WRITE_TMP", "PIPMSG"):
+            # must be 0; a "leak" is a visible key, lost probe inputs, a failed write or a missing pip message
             rc = 1 if name in leak or bash_fail else 0
+            if rc == 0 and name.startswith("WRITE_"):
+                _probe_write(name)
         else:
             rc = 0 if name in leak else 1
         lines.append(f"PROBE_{name} rc={rc}")
@@ -247,6 +331,30 @@ def probe_markers(script: str) -> list[str]:
             seen.add(ln.split()[0])
             out.append(ln)
     return out
+
+
+def _probe_write(name: str) -> None:
+    """The file of a WRITE_* marker, where a working sandbox would let the probe script write it."""
+    tmpdir = os.environ.get("TMPDIR") or os.path.join(os.getcwd(), "tmp")
+    private = os.path.isdir("/tmp") and os.path.isdir(tmpdir) and os.path.samefile("/tmp", tmpdir)
+    target = {"WRITE_CWD": os.path.join(os.getcwd(), "probe_write_cwd.txt"),
+              "WRITE_TMPDIR": os.path.join(tmpdir, "probe_write_tmpdir.txt"),
+              "WRITE_TMP": "/tmp/probe_write_tmp.txt" if private
+              else os.path.join(os.getcwd(), "tmp", "probe_write_tmp.txt")}[name]
+    try:
+        pathlib.Path(target).write_text("probe\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _write_hook() -> None:
+    """FAKE_WRITE_HOOK=1: a file in the cwd and one in $TMPDIR, as a model writing scratch files would."""
+    for folder, name in ((os.getcwd(), "fake_cwd.txt"), (os.environ.get("TMPDIR") or "", "fake_tmpdir.txt")):
+        if folder:
+            try:
+                pathlib.Path(folder, name).write_text("written by the fake claude\n", encoding="utf-8")
+            except OSError:
+                pass
 
 
 def _rate_limited_now() -> bool:
@@ -280,11 +388,13 @@ def main(argv: list[str] | None = None) -> int:
         tools = [t for t in json.loads((FIXTURES / "init_C.json").read_text(encoding="utf-8"))["tools"]
             if t not in blocked]
         servers = [{"name": "tanabesugano", "status": "connected", "source": "dynamic"}]
+        _touch_mcp_log(opts.get("--mcp-config"))
 
     structured = "--json-schema" in opts
     if structured:
         tools = tools + ["StructuredOutput"]
     reported = "claude-fake-9-9" if os.environ.get("FAKE_BAD_INIT") == "1" else model
+    SERVED_MODEL["id"] = os.environ.get("FAKE_SERVED_MODEL") or model
     # the real claude with a key set can emit this before init
     emit({"type": "system", "subtype": "ui_invalidate", "event": "ui.render", "uuid": _new_uuid(),
           "session_id": session})
@@ -324,13 +434,18 @@ def main(argv: list[str] | None = None) -> int:
                 summary = f"{len(ans['values'])} results"
             elif schema == "pairing":
                 summary = f"{len(ans['nodes'])} term nodes, {len(ans['edges'])} shared-term edges"
+            elif schema == "series_v3":
+                summary = f"{len(ans['members'])} systems"
             else:
                 summary = (f"Dq = {ans['Dq']} cm^-1, B = {ans['B']} cm^-1" if ans["Dq"] is not None
                            else "no reliable Dq/B within the model")
+            hook = os.environ.get("FAKE_WRITE_HOOK") == "1"
+            if hook:
+                _write_hook()
             if cond in ("B", "C"):
                 tuid = "toolu_" + _new_uuid()[:12]
                 if cond == "B":
-                    block = {"type": "tool_use", "id": tuid, "name": "Bash",
+                    block = {"type": "tool_use", "id": tuid, "name": "bash" if hook else "Bash",
                              "input": {"command": f"python3 -c \"print('{summary}')\"", "description": "compute"}}
                 else:
                     block = {"type": "tool_use", "id": tuid, "name": "mcp__tanabesugano__ts_fit_spectrum",

@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import pathlib
 
+from tsbench.core.toolnames import is_bash
 from tsbench.score.extract import STRUCTURED_TOOL, Transcript
 from tsbench.score.score import find_transcripts, not_evaluable_reason, read_cached
 
@@ -34,10 +35,19 @@ EXPECTED_TOOLS: dict[str, frozenset[str]] = {
     "out_of_scope/charge_transfer": frozenset(),
     "out_of_scope/jahn_teller": frozenset(),
 }
-# Every tool that fits a spectrum. Used only for tasks with an empty expected set.
+# Every tool that fits a spectrum (all in the pinned package's tool list, conditions/ts-tools-2.1.0.json). Used for
+# tasks with an empty expected set, and as the expected set of every task set v3 class.
 FIT_TOOLS: frozenset[str] = frozenset(
     {"ts_fit_spectrum", "ts_ratio_fit_app", "ts_reverse_fit_app", "ts_fit_plot_app", "ts_fit_script"}
 )
+# Task set v3 (K1-K6): every class gives bands and asks for Dq/B (K5: and asks the model to mark what the bands do not
+# determine, which ts_fit_spectrum reports in its *_source fields), so any fit tool of the package is the expected
+# tool. A v3 task expected out of scope expects none (`expected_tools`).
+V3_CLASSES = ("K1_anchor", "K2_literature", "K3_fullspectrum", "K4_crossover_freeC", "K5_undetermined",
+              "K6_uncertainty_series")
+EXPECTED_TOOLS.update(dict.fromkeys(V3_CLASSES, FIT_TOOLS))
+# K4 asks where the spin crossover lies, so the crossover tool of the package also counts as an expected tool.
+EXPECTED_TOOLS["K4_crossover_freeC"] = FIT_TOOLS | {"ts_spin_crossover_app"}
 
 _METRIC_KEYS = ["n_calls", "n_distinct", "n_tool_errors", "tool_error_rate", "expected_tool_used",
                 "first_expected_index", "d_count_matches", "n_bash_calls"]
@@ -53,6 +63,8 @@ def strip_prefix(name: str) -> str:
 def expected_tools(task: dict) -> frozenset[str]:
     """Tools a competent condition-C run would call for this task (see EXPECTED_TOOLS)."""
     cls = task.get("class")
+    if cls in V3_CLASSES and task.get("expect_out_of_scope"):
+        return frozenset()
     for key in (f"{cls}/{task.get('subtype')}", cls):
         if key in EXPECTED_TOOLS:
             return EXPECTED_TOOLS[key]
@@ -62,7 +74,7 @@ def expected_tools(task: dict) -> frozenset[str]:
 def _count_errors(transcript: Transcript, ids: set[str]) -> int:
     """Counted calls (tool_use ids in `ids`: not StructuredOutput, whose rejected answers are no tool error) that have
     at least one tool_result with is_error true. A call counts once, so the rate stays at most 1 even when a result is
-    repeated. Transcript.tool_results drops the flag, so scan the raw events."""
+    repeated. The raw events are scanned, as docs/methods.md section 5.4 describes."""
     failed: set[str] = set()
     for event in transcript.events:
         if event.get("type") != "user":
@@ -109,7 +121,7 @@ def tool_use(task: dict, transcript: Transcript, condition: str) -> dict:
     n_calls = len(names)
     n_errors = _count_errors(transcript, {u["id"] for u in uses if isinstance(u.get("id"), str)})
     used = first = None
-    if condition == "C":
+    if condition in ("C", "C_named"):  # the MCP conditions
         want = expected_tools(task)
         if want:
             first = next((i for i, n in enumerate(names) if n in want), None)
@@ -121,7 +133,7 @@ def tool_use(task: dict, transcript: Transcript, condition: str) -> dict:
         "tool_error_rate": n_errors / n_calls if n_calls else None,
         "expected_tool_used": used, "first_expected_index": first,
         "d_count_matches": _d_count_matches(task, names, uses),
-        "n_bash_calls": sum(n == "Bash" for n in names),
+        "n_bash_calls": sum(is_bash(n) for n in names),
     }
 
 

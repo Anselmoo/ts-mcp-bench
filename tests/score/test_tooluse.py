@@ -279,3 +279,36 @@ def test_the_terms_table_tool_counts_as_the_expected_tool_for_curve_diagram_and_
     other = run(tmp_path, [call(0, P + "ts_compute_app", {}), result(0)], tk)
     assert other["expected_tool_used"] is True  # the compute app stays an expected tool
     assert run(tmp_path, [call(0, "Bash", {}), result(0)], tk)["expected_tool_used"] is False
+
+
+def test_v3_classes_expect_a_fit_tool_of_the_package(tmp_path):
+    """Every v3 class (K1-K6) asks for Dq/B from bands, so a C run that calls ts_fit_spectrum used the expected tool;
+    an expected out-of-scope v3 task expects no fit tool. Every fit tool is one the pinned package lists.
+
+    Red before the fix: AssertionError: assert False is True (expected_tool_used of a K1 run calling
+    ts_fit_spectrum: EXPECTED_TOOLS had no v3 class)."""
+    golden = json.loads((pathlib.Path(tu.__file__).resolve().parents[1] / "data" / "conditions"
+                         / "ts-tools-2.1.0.json").read_text(encoding="utf-8"))
+    names = {t if isinstance(t, str) else t["name"] for t in golden["tools"]}
+    assert tu.FIT_TOOLS <= names
+    k1 = task(**{"class": "K1_anchor"}, subtype=None)
+    assert run(tmp_path, [call(1, P + "ts_fit_spectrum", {"d_count": 3}), result(1)], k1)["expected_tool_used"] is True
+    for t in load("confirmatory", "v3") + load("pilot", "v3"):
+        want = frozenset() if t.get("expect_out_of_scope") else tu.EXPECTED_TOOLS[t["class"]]
+        assert want >= tu.FIT_TOOLS or not want, t["id"]
+        assert tu.expected_tools(t) == want, t["id"]
+
+
+def test_k4_counts_the_spin_crossover_tool_as_an_expected_tool(tmp_path):
+    """K4 asks where the spin crossover lies, so a C run that calls ts_spin_crossover_app used an expected tool, as
+    does a run that calls a fit tool. The other v3 classes do not count the crossover tool. Descriptive metric only.
+
+    Red before the fix: AssertionError: assert False is True (expected_tool_used of a K4 run calling
+    ts_spin_crossover_app: the K4 entry held only the fit tools)."""
+    k4 = task(**{"class": "K4_crossover_freeC"}, subtype=None)
+    ev = [call(1, P + "ts_spin_crossover_app", {"d_count": 6}), result(1)]
+    assert run(tmp_path, ev, k4)["expected_tool_used"] is True
+    assert run(tmp_path, [call(1, P + "ts_fit_spectrum", {"d_count": 6}), result(1)], k4)["expected_tool_used"] is True
+    assert tu.EXPECTED_TOOLS["K4_crossover_freeC"] == tu.FIT_TOOLS | {"ts_spin_crossover_app"}
+    for cls in set(tu.V3_CLASSES) - {"K4_crossover_freeC"}:
+        assert tu.EXPECTED_TOOLS[cls] == tu.FIT_TOOLS, cls

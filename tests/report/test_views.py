@@ -143,11 +143,15 @@ def test_pages_are_self_contained_and_themed(tmp_path):
     assert (runs / "views" / "INDEX.html").read_text(encoding="utf-8").count("<script>") == 1
 
 
-def test_long_tool_results_are_truncated(tmp_path):
+def test_a_long_tool_result_is_shown_whole_and_folded(tmp_path):
+    """H-0e: the page holds all 50 000 characters of the result, in a <details> it may fold away. Observed red against
+    commit 526033b: assert (('Y' * 50000) in '<!doctype html>...') failed: the view cut the result at 2000
+    characters."""
     runs, _ = hand_made(tmp_path, tool_result="Y" * 50000, answer="short")
     report.render_dir(runs)
     view = next((runs / "views").glob("*/*/*/*.html")).read_text(encoding="utf-8")
-    assert "truncated, 48000 more characters" in view and len(view) < 20000
+    assert "Y" * 50000 in view and "truncated" not in view
+    assert "<details><summary>50000 characters</summary><pre>" + "Y" * 50000 in view
 
 
 def test_render_is_a_pure_function_of_its_inputs(tmp_path):

@@ -1,6 +1,7 @@
 """Where tests live: all of them under tests/, none in the package, and the wheel carries none.
 
-tests/ mirrors src/tsbench/ (tests/tools/ mirrors tools/ci/). The layer rule scans the package, not the tests.
+tests/ mirrors src/tsbench/ (tests/tools/ mirrors tools/ci/, tests/tsbench_explore/ mirrors src/tsbench_explore/).
+The layer rule scans the package, not the tests.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "tsbench"
 TESTS = ROOT / "tests"
 # tests/<name>/ whose counterpart is not a folder of the package
-COUNTERPART = {"tools": ROOT / "tools" / "ci"}
+COUNTERPART = {"tools": ROOT / "tools" / "ci", "tsbench_explore": ROOT / "src" / "tsbench_explore"}
 NOT_MIRRORS = {"fixtures", "__pycache__"}
 
 

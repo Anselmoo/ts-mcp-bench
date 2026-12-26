@@ -17,7 +17,7 @@ from collections import defaultdict
 from tsbench.analyze.common import arguments, iter_runs, load_tasks, median, read_csv, times, write_csv, write_readme
 from tsbench.analyze.errors import run_errors, tool_steps
 from tsbench.score.extract import Transcript, is_progress_line
-from tsbench.score.score import read_sidecar, seconds_of, tokens_of, usage_detail
+from tsbench.score.score import effort_used_at, read_sidecar, seconds_of, tokens_of, usage_detail
 
 __all__ = ["effort_of", "estimated_thinking", "main"]
 
@@ -26,6 +26,11 @@ README = """
 
 Inputs: the transcripts and sidecars (`<task>-k<i>.meta.json`) of one scored run folder, its `scores.csv` (for
 `correct`, `class` and `evaluable`) and, when it exists, its `metrics/consistency.csv`.
+
+`effort` is the level the plan requested (the run folder's name), `effort_used` the level the run passed to
+--effort (from its sidecar's argv, else its plan record); they differ where the effort rule raised a level the model
+does not accept (DeepSeek V4.1: medium -> high). Every table groups by the requested level, the design factor, and
+names the level sent beside it.
 
 `runs.csv`: per run the thinking tokens (`output_tokens_details.thinking_tokens` of the result event's usage; empty
 when the event does not report them), the thinking tokens the progress lines estimate (`estimated_thinking_tokens`:
@@ -50,21 +55,29 @@ correct ones, whether they agree (`unanimous`), the timeouts, the median thinkin
 variation across the k runs, and the median wall time.
 """
 
-RUN_COLUMNS = ["run_id", "model", "condition", "effort", "task_id", "class", "correct", "evaluable", "has_result",
-               "result_subtype", "thinking_tokens", "estimated_thinking_tokens", "output_tokens", "num_turns",
-               "n_tool_steps", "n_failed_steps", "wall_time_s", "duration_s", "api_duration_s", "thinking_s", "tool_s",
-               "failed_step_s", "timed_out", "cost_unknown", "flags", "cost_usd"]
+RUN_COLUMNS = ["run_id", "model", "condition", "effort", "effort_used", "task_id", "class", "correct", "evaluable",
+               "has_result", "result_subtype", "thinking_tokens", "estimated_thinking_tokens", "output_tokens",
+               "num_turns", "n_tool_steps", "n_failed_steps", "wall_time_s", "duration_s", "api_duration_s",
+               "thinking_s", "tool_s", "failed_step_s", "timed_out", "cost_unknown", "flags", "cost_usd"]
 CONSISTENCY = ["n_tasks", "n_unanimous", "unanimity_rate", "mean_pairwise_agreement", "median_cv_dq"]
-GROUP_COLUMNS = ["model", "condition", "effort", "n_runs", "n_correct", "n_timeout", "n_cost_unknown",
+GROUP_COLUMNS = ["model", "condition", "effort", "effort_used", "n_runs", "n_correct", "n_timeout",
+                 "n_cost_unknown",
                  "median_thinking_tokens", "median_thinking_tokens_correct", "median_thinking_tokens_wrong",
                  "median_output_tokens", "median_output_tokens_correct", "median_output_tokens_wrong",
                  "median_num_turns", "median_wall_time_s", "median_wall_time_s_correct", "median_wall_time_s_wrong",
                  "rank_corr_thinking_correct", "thinking_share_of_wall", "tool_share_of_wall",
                  "failed_step_share_of_wall", *CONSISTENCY]
-TIMEOUT_COLUMNS = ["run_id", "model", "condition", "effort", "task_id", "class", "correct", "wall_time_s",
+TIMEOUT_COLUMNS = ["run_id", "model", "condition", "effort", "effort_used", "task_id", "class", "correct",
+                   "wall_time_s",
                    "estimated_thinking_tokens", "n_tool_steps", "n_failed_steps", "thinking_s", "flags"]
-TASK_COLUMNS = ["model", "condition", "effort", "task_id", "class", "k", "n_correct", "unanimous", "n_timeout",
+TASK_COLUMNS = ["model", "condition", "effort", "effort_used", "task_id", "class", "k", "n_correct", "unanimous",
+                "n_timeout",
                 "median_thinking_tokens", "cv_thinking_tokens", "median_wall_time_s"]
+
+
+def _used(rows: list[dict]) -> str:
+    """The levels sent by the runs of one group, "," between several."""
+    return ",".join(sorted({str(r["effort_used"]) for r in rows}))
 
 
 _ESTIMATE = re.compile(r'"estimated_tokens"\s*:\s*(\d+)')
@@ -145,7 +158,8 @@ def _groups(rows: list[dict], consistency: list[dict]) -> list[dict]:
     for key, rs in sorted(cells.items()):
         right = [r for r in rs if r["correct"] is True]
         wrong = [r for r in rs if r["correct"] is not True]
-        row = {"model": key[0], "condition": key[1], "effort": key[2], "n_runs": len(rs), "n_correct": len(right),
+        row = {"model": key[0], "condition": key[1], "effort": key[2], "effort_used": _used(rs), "n_runs": len(rs),
+               "n_correct": len(right),
                "n_timeout": sum(r["timed_out"] is True for r in rs),
                "n_cost_unknown": sum(r["cost_unknown"] is True for r in rs),
                "rank_corr_thinking_correct": _rank_corr(rs),
@@ -183,7 +197,8 @@ def _tasks(rows: list[dict]) -> list[dict]:
     out = []
     for (model, cond, effort, task), rs in sorted(cells.items()):
         flags = [r["correct"] is True for r in rs]
-        out.append({"model": model, "condition": cond, "effort": effort, "task_id": task, "class": rs[0]["class"],
+        out.append({"model": model, "condition": cond, "effort": effort, "effort_used": _used(rs), "task_id": task,
+                    "class": rs[0]["class"],
                     "k": len(rs), "n_correct": sum(flags), "unanimous": len(set(flags)) == 1,
                     "n_timeout": sum(r["timed_out"] is True for r in rs),
                     "median_thinking_tokens": median(r["thinking_tokens"] for r in rs),
@@ -195,8 +210,9 @@ def _tasks(rows: list[dict]) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     runs, out, split = arguments("tsbench analyze effort", __doc__ or "", argv)
     rows = []
-    for run in iter_runs(runs, load_tasks(split)):
+    for run in iter_runs(runs, load_tasks(split, runs)):
         rows.append({"run_id": run.run_id, "model": run.model, "condition": run.condition, "effort": run.effort,
+                     "effort_used": run.score.get("effort_used") or effort_used_at(run.path, run.effort),
                      "task_id": run.task_id, "class": run.cls, "correct": run.correct, "evaluable": run.evaluable,
                      **effort_of(run.path, run.tr)})
     write_csv(out / "runs.csv", RUN_COLUMNS, rows)

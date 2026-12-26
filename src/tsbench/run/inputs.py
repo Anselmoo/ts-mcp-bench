@@ -58,6 +58,17 @@ def tsbench_version() -> str:
         return getattr(tsbench, "__version__", "unknown")
 
 
+GATEWAY_MODELS_NAME = "gateway_models.json"
+
+
+def gateway_models_text(recorded: dict) -> str:
+    """A /v1/models snapshot rebuilt from the plan header's `gateway_models` (the plan's models and their input lists,
+    which is all a plan build reads), so that commands.sh can pass `--gateway-models`. Its bytes are not those of the
+    original file: `sha256_of_original` names that file's sha256."""
+    data = [{"id": m, "input": list(v)} for m, v in sorted(recorded["inputs"].items())]
+    return json.dumps({"object": "list", "data": data, "sha256_of_original": recorded["sha256"]}, indent=1) + "\n"
+
+
 # ------------------------------------------------------------------ command lines
 def run_argv(given: dict, *, out_ref, plan_ref, tsbench="tsbench", resume: bool = False) -> list:
     """`tsbench run ...` with the flags of the invocation `given` (the parsed arguments before the runner filled them
@@ -69,6 +80,8 @@ def run_argv(given: dict, *, out_ref, plan_ref, tsbench="tsbench", resume: bool 
         for name in ("split", "models", "conditions", "effort", "k", "limit"):
             if given.get(name) is not None:
                 argv += [f"--{name}", given[name]]
+        if given.get("task_set") not in (None, "v2"):  # v2 is the default: a Study 1 command line stays as it was
+            argv += ["--task-set", given["task_set"]]
     for name, flag in (("budget_usd", "--budget-usd"), ("per_call_usd", "--per-call-usd")):
         if given.get(name) is not None:
             argv += [flag, given[name]]
@@ -77,8 +90,14 @@ def run_argv(given: dict, *, out_ref, plan_ref, tsbench="tsbench", resume: bool 
         argv.append("--dry-run")
     if given.get("gateway"):
         argv.append("--gateway")
+    if given.get("gateway_models") and not given.get("plan"):  # the snapshot's model inputs next to this file
+        argv += ["--gateway-models", Raw('"$HERE/' + GATEWAY_MODELS_NAME + '"')]
     if given.get("preregistered"):
         argv += ["--i-have-preregistered", given["preregistered"]]
+    if given.get("sealed_plan"):  # the sealed header next to this file (inputs/plan.sealed.json), the deposited one
+        argv += ["--sealed-plan", Raw('"$HERE/plan.sealed.json"')]
+    if given.get("cost_samples"):  # the merged earlier costs next to this file (inputs/cost_samples/scores.csv)
+        argv += ["--cost-samples", Raw('"$HERE/cost_samples"')]
     if resume:
         argv.append("--resume")
     return argv
@@ -110,11 +129,15 @@ def plan_build_argv(header: dict, *, out_plan, preregistered: str | None, tsbenc
         argv += ["--k-from", spec["k_from"]]
     if spec.get("stage"):
         argv += ["--stage", spec["stage"]]
+    if spec.get("task_set"):
+        argv += ["--task-set", spec["task_set"]]
     argv += ["--budget-usd", spec["budget_usd"]]
     if spec.get("limit") is not None:
         argv += ["--limit", spec["limit"]]
     if spec.get("gateway"):
         argv.append("--gateway")
+    if header.get("gateway_models"):
+        argv += ["--gateway-models", Raw('"$HERE/' + GATEWAY_MODELS_NAME + '"')]
     if spec.get("system_prompt_file", plan_mod.DEFAULT_SYSTEM_PROMPT) != plan_mod.DEFAULT_SYSTEM_PROMPT:
         argv += ["--system-prompt-file", spec["system_prompt_file"]]
     if spec["split"] == "confirmatory" and preregistered:
@@ -284,6 +307,20 @@ def cost_text(manifest: dict, *, gateway: bool, dry_run: bool) -> str:
     return f"USD {float(manifest.get('total_cost_usd') or 0):.4f} (run-set budget USD {manifest.get('budget_usd')})"
 
 
+def budget_lines(manifest: dict) -> list[str]:
+    """The plan's budget when this invocation's differs from it, and every recorded change, then a blank line;
+    nothing when the budget never changed."""
+    plan_budget, budget = manifest.get("budget_plan_usd"), manifest.get("budget_usd")
+    changes = manifest.get("budget_changes") or []
+    out = []
+    if plan_budget is not None and budget is not None and plan_budget != budget:
+        out.append(f"- budget of the plan: USD {plan_budget}; this invocation: USD {budget}")
+    for c in changes:
+        when = "on --resume" if c.get("resume") else "at the start"
+        out.append(f"- budget changed {when} ({c.get('at_utc')}): USD {c.get('from_usd')} -> USD {c.get('to_usd')}")
+    return [*out, ""] if out else []
+
+
 def status_lines(manifest: dict) -> list[str]:
     """How many runs were done, skipped or not run, and why."""
     c = manifest.get("counts") or {}
@@ -320,6 +357,11 @@ def status_lines(manifest: dict) -> list[str]:
         out.append(f"- {why}: {rest}")
     if manifest.get("flagged_runs"):
         out.append(f"- flagged runs (see MANIFEST.json `flagged_runs`): {len(manifest['flagged_runs'])}")
+    if manifest.get("outcomes"):  # Study 2 (H-0c): every outcome by name, and each run without a result
+        named = ", ".join(f"{k} {v}" for k, v in manifest["outcomes"].items())
+        out.append(f"- outcomes of the {manifest.get('sidecars', 0)} runs with a sidecar: {named}")
+        for row in manifest.get("runs_without_result") or []:
+            out.append(f"  - without result: `{row['run_id']}` ({row['outcome']})")
     return out
 
 
@@ -330,7 +372,8 @@ def readme_text(manifest: dict, *, title: str, gateway: bool, dry_run: bool, sea
     stop = manifest.get("stop") or {}
     quota = "stopped by the quota" + (f" ({stop['scope']} cap)" if stop.get("scope") in ("daily", "monthly") else "")
     state = ("running" if running else "interrupted" if manifest.get("interrupted")
-             else "stopped by an error" if manifest.get("finished") is False
+             else "stopped by an error" + (f" ({stop['error']})" if stop.get("error") else "")
+             if manifest.get("finished") is False
              else quota if stop.get("reason") == "quota_exhausted"
              else "stopped by API errors" if stop.get("reason") == "api_errors"
              else "stopped by the budget" if manifest.get("stopped_by_budget") else "finished")
@@ -355,6 +398,7 @@ def readme_text(manifest: dict, *, title: str, gateway: bool, dry_run: bool, sea
         *status_lines(manifest),
         "",
         f"Total cost: {cost_text(manifest, gateway=gateway, dry_run=dry_run)}", "",
+        *budget_lines(manifest),
         "## Inputs (next to the outputs)", "",
         "- `inputs/commands.sh`: the command lines that made this run set (keys by name only)",
         f"- `inputs/{plan_name}`: the plan" + (" (sealed header only)" if sealed else " (byte for byte)"),
@@ -376,10 +420,10 @@ def readme_text(manifest: dict, *, title: str, gateway: bool, dry_run: bool, sea
 
 
 # ------------------------------------------------------------------ writing
-def _split_task_ids(split: str) -> list[str] | None:
+def _split_task_ids(split: str, version: str = "v2") -> list[str] | None:
     from tsbench.tasks import load
     try:
-        return [t["id"] for t in load(split)]
+        return [t["id"] for t in (load(split) if version == "v2" else load(split, version))]
     except (OSError, ValueError):
         return None
 
@@ -423,15 +467,19 @@ def write_start(out: pathlib.Path, *, given: dict, plan_obj, sealed: bool, manif
         if plan_path.exists() and previous_id and previous_id != plan_obj.plan_id:
             plan_path.rename(inp / f"plan.prev-{previous_id[:16]}.jsonl")
     write_text_atomic(plan_path, plan_text)
+    if header.get("gateway_models"):  # what the plan recorded of the /v1/models snapshot, for commands.sh
+        write_text_atomic(inp / GATEWAY_MODELS_NAME, gateway_models_text(header["gateway_models"]))
     # hashes
     from tsbench.tasks import hash_path, tasks_path
+    version = plan_mod.task_set_of(header["spec"])
     try:
-        tasks_sha = sha256_bytes(tasks_path().read_bytes())
-        split_sha = split_line_sha256(hash_path().read_text(encoding="utf-8"), header["spec"]["split"])
+        tasks_sha = sha256_bytes(tasks_path(version).read_bytes())
+        split_sha = split_line_sha256(hash_path(version).read_text(encoding="utf-8"), header["spec"]["split"])
     except OSError:
         tasks_sha = split_sha = None
     h = hashes(plan_obj=plan_obj, sealed=sealed, plan_file_sha256=sha256_bytes(plan_text.encode("utf-8")),
-               tasks_file=f"tasks/{tasks_path().name}", tasks_file_sha256=tasks_sha, split_sha256=split_sha,
+               tasks_file=f"tasks/{'' if version == 'v2' else version + '/'}{tasks_path(version).name}",
+               tasks_file_sha256=tasks_sha, split_sha256=split_sha,
                manifest=manifest)
     write_text_atomic(inp / HASHES_NAME, json.dumps(record(h), indent=2, sort_keys=True) + "\n")
     # commands.sh: written by the first invocation; a --resume appends its line
@@ -439,7 +487,9 @@ def write_start(out: pathlib.Path, *, given: dict, plan_obj, sealed: bool, manif
     started = manifest.get("start_time_utc") or dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     if not (resume and cmd_path.exists()):
         plan_task_ids = None if sealed else list(dict.fromkeys(r["task_id"] for r in plan_obj.runs))
-        reason = plan_reconstructible(header, plan_task_ids, _split_task_ids(header["spec"]["split"]))
+        split_ids = (_split_task_ids(header["spec"]["split"]) if version == "v2"
+                     else _split_task_ids(header["spec"]["split"], version))
+        reason = plan_reconstructible(header, plan_task_ids, split_ids)
         text = commands_text(title=title, given=given, header=header, sealed=sealed, rebuild_reason=reason,
                              started_utc=started, version=tsbench_version(), git_commit=manifest.get("git_commit"),
                              original=record(original), fake_env=record(dict(fake_env or {})),

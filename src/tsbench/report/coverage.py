@@ -36,16 +36,20 @@ REASON_LABEL = {"rate_limited": "HTTP 429", "api_error": "API error"}
 def coverage(run_sets, k: int = 3, models=None, conds=CONDS, effort: str = "medium") -> dict:
     """{k, effort, models, conds, tasks: [{id, class}], cells: [{task, class, model, cond, ok, bad: {reason: n}}],
     skipped_run_sets: [name]}. `run_sets`: RunSet objects or plain folders; `models` None = the models found."""
+    from tsbench.report.base import tasks_of_runs
     from tsbench.score import score as S
     from tsbench.tasks import load
 
-    tasks = {t["id"]: t for t in load("pilot")}
+    sets = as_run_sets(run_sets)
+    versions = sorted({S.task_set_of_runs(rs.path) for rs in sets}) or ["v2"]
+    version = versions[0] if len(versions) == 1 else "v2"  # one coverage table, one task set
+    tasks = {t["id"]: t for t in load("pilot")} if version == "v2" else tasks_of_runs(sets[0].path)
     ok: dict = collections.defaultdict(set)           # (task, model, cond) -> the k of its evaluable runs
     bad: dict = collections.defaultdict(dict)         # (task, model, cond) -> {k: reason of its not evaluable run}
     skipped, seen_models = [], set()
-    for rs in as_run_sets(run_sets):
+    for rs in sets:
         try:
-            S.check_runs_match(rs.path, tasks, "v2", "pilot")
+            S.check_runs_match(rs.path, tasks, version, "pilot")
         except Exception:  # noqa: BLE001 - run sets of another task set
             skipped.append(rs.name)
             continue
@@ -99,7 +103,8 @@ def context(cov: dict, generated: str | None = None) -> dict:
     have = sum(min(c["ok"], k) for c in cov["cells"])
     want = len(cov["cells"]) * k
     runs_per_cell = sorted({min(c["ok"], k) for c in cov["cells"]})
-    even = (f"every cell has {page.plural(runs_per_cell[0], 'evaluable run')}" if len(runs_per_cell) == 1
+    even = ("" if not runs_per_cell
+            else f"every cell has {page.plural(runs_per_cell[0], 'evaluable run')}" if len(runs_per_cell) == 1
             else f"cells have {runs_per_cell[0]} to {runs_per_cell[-1]} evaluable runs")
     summary = (f"{have} of {want} evaluable runs for k = {k} ({fixed(100 * have / want)} %): {even}." if want
                else "No cells.")
@@ -129,7 +134,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--effort", default="medium")
     a = ap.parse_args(argv)
     models = [m for m in (a.models or "").split(",") if m] or None
-    cov = coverage(run_sets_in(a.runs), k=a.k, models=models, effort=a.effort)
+    sets = run_sets_in(a.runs)
+    cov = coverage(sets, k=a.k, models=models, effort=a.effort)
+    if not cov["cells"] or not cov["models"]:
+        print(f"tsbench report coverage: no run of effort {a.effort} found under {', '.join(a.runs)} "
+              f"({len(sets)} run sets read, {len(cov['skipped_run_sets'])} skipped for their task set); a symlinked "
+              "run set is not followed: pass its real folder. Nothing written.", file=sys.stderr)
+        return 1
     out = pathlib.Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(build_html(cov), encoding="utf-8")

@@ -146,6 +146,23 @@ def test_sentence_numbers_follow_data():
     assert a[0] != b[0]
 
 
+def test_the_headline_bullets_leave_k5_out_and_show_it_apart_as_descriptive():
+    """K5 (Study 2) is descriptive only and enters no test: like the dashboard tiles and the headline figure, the
+    first bullets of the comparison page leave its runs out, and a bullet of its own shows them as descriptive.
+
+    Red before the fix: "AssertionError: Share of evaluable runs answered correctly with TS-MCP (C): Haiku 63 % against
+    A 50 %." (K5 pooled into the headline share: 5 of 8 instead of 1 of 4)."""
+    runs = (many(1, 4, cond="C", cls="K1_anchor") + many(4, 4, cond="C", cls="K5_undetermined")
+            + many(0, 4, cond="A", cls="K1_anchor") + many(4, 4, cond="A", cls="K5_undetermined"))
+    s = cmp.sentences(runs)
+    assert "Haiku 25 %" in s[0] and "A 0 %" in s[0], s[0]
+    assert "K5_undetermined" not in s[1], s[1]
+    k5 = [x for x in s if "K5" in x and "descriptive" in x]
+    assert len(k5) == 1 and "Haiku 100 %" in k5[0] and "A 100 %" in k5[0], s
+    assert len(s) == 4
+    assert len(cmp.sentences(many(1, 4, cond="C", cls="K1_anchor"))) == 3  # no K5 runs: no K5 bullet
+
+
 # ---- heatmap
 def test_heatmap_class_order_a_accuracy_desc():
     runs = (many(4, 4, cond="A", cls="easy") + many(1, 4, cond="A", cls="mid") + many(0, 4, cond="A", cls="hard")

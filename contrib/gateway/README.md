@@ -10,7 +10,9 @@ An OpenAI-compatible gateway (LiteLLM): a local LiteLLM proxy routes `claude -p`
 3. `pip install 'litellm[proxy]'` and `litellm --config litellm.yaml --host 127.0.0.1 --port 4000` (the proxy
    listens on the loopback interface only).
 4. `unset ANTHROPIC_API_KEY; export ANTHROPIC_BASE_URL=http://localhost:4000 ANTHROPIC_AUTH_TOKEN=$LITELLM_MASTER_KEY`
-5. `tsbench run ... --gateway` with a `gwdg-*` model name from `litellm.yaml`; the run uses the flags of
+5. Save the endpoint's model list (`curl -H "Authorization: Bearer $GWDG_API_KEY" https://chat-ai.academiccloud.de/v1/models > models.json`)
+   and pass it as `--gateway-models models.json`: its `input` lists decide which models get the image tools in C.
+   `tsbench run ... --gateway` with a `gwdg-*` model name from `litellm.yaml`; the run uses the flags of
    `docs/methods.md` (section 3) and records the endpoint as `gateway localhost:4000`.
 
 Record per run: gateway version, `drop_params`, any `CLAUDE_CODE_DISABLE_*` flag,

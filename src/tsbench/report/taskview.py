@@ -45,6 +45,15 @@ ORACLE_TEXT = {"closed_form": "closed form (Underhill–Billing)", "forward_mode
                "forward_model_lsq": "least-squares fit, forward model", "microstate_count": "microstate count",
                "none": "no Dq/B exists"}
 _PACKAGE_ORACLES = ("forward_model", "forward_model_lsq")
+
+
+def oracle_text(task: dict) -> str:
+    """The reference method of a task: a Study 1 oracle name (`ORACLE_TEXT`), or for task set v3, whose `oracle` is the
+    record {tag, commit, file} of the independent determinant oracle, that oracle and its tag."""
+    o = task.get("oracle")
+    if isinstance(o, dict):
+        return "determinant oracle" + (f" ({o['tag']})" if o.get("tag") else "")
+    return ORACLE_TEXT.get(o or "none", "")
 FOLD_AFTER = 6  # a reference list with more items than this keeps the rest in `reference_more`
 PAIRING_TOLERANCE = "exact nodes, edges and ground terms"
 MUST_DECLINE = "must decline"
@@ -213,6 +222,8 @@ def _source(task: dict, table: dict, oracle: str | None) -> dict:
     if task.get("class") in LITERATURE:
         return literature.source_parts(table.get(literature._norm_name(task.get("system") or "")))
     name = task.get("oracle") or "none"
+    if isinstance(name, dict):  # task set v3: the determinant oracle record
+        return {"text": oracle_text(task), "doi": None, "locator": None}
     text = ORACLE_TEXT.get(name, name)
     if oracle and name in _PACKAGE_ORACLES:
         text += f" · tanabesugano {oracle}"
@@ -303,7 +314,7 @@ def tasks_view(order: Sequence[str], tasks: dict[str, dict], by_task: dict[tuple
         task = tasks[t]
         cls = task["class"]
         block = blocks.setdefault(cls, {"class": cls, "definition": CLASS_DEFINITIONS.get(cls, ""), "n": 0,
-                                        "oracle": ORACLE_TEXT.get(task.get("oracle") or "none", ""), "tolerance": "",
+                                        "oracle": oracle_text(task), "tolerance": "",
                                         "k": dict.fromkeys(conds, 0), "n_by": dict.fromkeys(conds, 0),
                                         "tasks": [], "_records": []})
         reference, more = _reference(task)

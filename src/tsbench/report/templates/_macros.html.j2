@@ -1,5 +1,5 @@
 {#- Shared page parts. Import them with {% from "_macros.html.j2" import status_chip, legend_html, fig, link,
-prereg_tables %}.
+prereg_tables, family_tables %}.
 Every value is escaped by the environment; `icon`, `STATUS`, `STATUS_TEXT` and `SEG_KEYS` are globals of page.ENV. -#}
 
 {#- Icon and text of a status; never colour alone. -#}
@@ -66,5 +66,66 @@ heading level; with `efficiency` the descriptive ratios of the block follow the 
 {% for r in b.efficiency %}<tr><td class="nw">{{ r.metric }}</td><td class="nw">{{ r.model }}</td>{% for k in ("A", "B", "A_correct", "B_correct") %}<td class="num" title="{{ plural(r.tasks[k], "task") if k in r.tasks else "no row" }}">{{ r.ratios[k] if k in r.ratios else "–" }}</td>{% endfor %}</tr>
 {% endfor %}</tbody></table></div>
 {% endif %}
+{% endfor %}
+{%- endmacro %}
+
+{#- The preregistered analysis of Study 2 (report/prereg.py `families`, from families.json): per block the label of
+pilot data, the primary family of each model group with its sensitivity analysis, the secondary tests, the
+exploratory arm and the descriptive tables. With `ids` the tables are tbl-fam-<kind> (a suffix -2, -3, ... from the
+second block on); `sub`: the heading level. -#}
+{% macro family_tables(blocks, cls="", ids=false, sub="h3") -%}
+{% for b in blocks %}{% set sfx = "" if loop.first else "-" ~ loop.index %}
+{% if b.label %}<p class="warn"><b>{{ b.label }}</b></p>
+{% endif %}
+<p class="muted">From families.json of <code>{{ b.set }}</code>{% if b.split %} · {{ b.split }} split{% endif %}{% if b.settings.k %} · k = {{ b.settings.k }}{% endif %}{% if b.settings.effort %} · effort {{ b.settings.effort }}{% endif %}{% if b.tasks %} · tasks from the task file: {% for k, v in b.tasks.items() %}{{ k }} {{ v }}{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}. Unit: the task. d<sub>t</sub> = mean over the models of the task's share correct under C minus under the other condition (evaluable runs). Fixed sequence at family-wise α = {{ b.settings.alpha or 0.05 }}: H1, then H2, then H3a–c with Holm over three; a later hypothesis is tested only if the earlier one is supported. Test: two-sided paired sign-flip permutation test of mean(d<sub>t</sub>), {{ b.settings.n_sign or 100000 }} random sign vectors, seed {{ b.settings.seed or 20261201 }}; support only with a positive mean. Interval: 95 % BCa bootstrap over tasks ({{ b.settings.n_boot or 10000 }} resamples) of the same mean(d<sub>t</sub>); where it is not BCa the cell says what it is. K5 is in no test.</p>
+{% for f in b.families %}
+<{{ sub }}>Primary family: {{ f.title }}</{{ sub }}>
+<p class="muted">Models: {{ f.models | join(", ") }}.</p>
+<div class="scroll"><table{% if cls %} class="{{ cls }}"{% endif %}{% if ids %} id="tbl-fam-{{ f.key }}{{ sfx }}"{% endif %}><thead><tr><th>Hypothesis</th><th>Statement</th><th class="num">tasks</th><th class="num">dropped</th><th class="num">mean d<sub>t</sub></th><th class="num">95 % interval</th><th class="num">p</th><th class="num">Holm p</th><th>Status</th></tr></thead><tbody>
+{% for r in f.tests %}<tr><td>{{ r.id }}</td><td>{{ r.statement }}</td><td class="num">{{ r.n }}</td><td class="num"{% if r.dropped_ids %} title="{{ r.dropped_ids }}"{% endif %}>{{ r.dropped }}</td><td class="num">{{ r.diff }}</td><td class="num">{{ r.ci }}</td><td class="num">{{ r.p }}</td><td class="num">{{ r.p_holm if r.id.startswith("H3") else "–" }}</td><td class="nw">{{ r.status }}</td></tr>
+{% endfor %}</tbody></table></div>
+{% endfor %}
+{% for f in b.sensitivity %}
+<{{ sub }}>Sensitivity: timeouts as missing ({{ f.title }})</{{ sub }}>
+<p class="muted">The same sequence with every timeout (an evaluable run without a result event and without a rescued answer) left out instead of counted wrong.</p>
+<div class="scroll"><table{% if cls %} class="{{ cls }}"{% endif %}{% if ids %} id="tbl-fam-sensitivity-{{ f.key }}{{ sfx }}"{% endif %}><thead><tr><th>Hypothesis</th><th class="num">tasks</th><th class="num">dropped</th><th class="num">mean d<sub>t</sub></th><th class="num">95 % interval</th><th class="num">p</th><th class="num">Holm p</th><th>Status</th></tr></thead><tbody>
+{% for r in f.tests %}<tr><td>{{ r.id }}</td><td class="num">{{ r.n }}</td><td class="num"{% if r.dropped_ids %} title="{{ r.dropped_ids }}"{% endif %}>{{ r.dropped }}</td><td class="num">{{ r.diff }}</td><td class="num">{{ r.ci }}</td><td class="num">{{ r.p }}</td><td class="num">{{ r.p_holm if r.id.startswith("H3") else "–" }}</td><td class="nw">{{ r.status }}</td></tr>
+{% endfor %}</tbody></table></div>
+{% endfor %}
+<{{ sub }}>Secondary tests (no correction, no confirmatory claim)</{{ sub }}>
+<p class="muted">Per model and stratum: exact Wilcoxon signed-rank test (Pratt zeros) of the per-task differences; mean difference with its 95 % BCa interval over tasks.{% if b.b_minus_a %} B − A pooled: sign-flip test as in the family.{% endif %}</p>
+<div class="scroll"><table{% if cls %} class="{{ cls }}"{% endif %}{% if ids %} id="tbl-fam-secondary{{ sfx }}"{% endif %}><thead><tr><th>Stratum</th><th>Model</th><th>Comparison</th><th class="num">tasks</th><th class="num">mean difference</th><th class="num">95 % interval</th><th class="num">p</th></tr></thead><tbody>
+{% for r in b.per_model %}<tr><td>{{ r.scope }}</td><td class="nw">{{ r.model }}</td><td>{{ r.contrast }}</td><td class="num">{{ r.n }}</td><td class="num">{{ r.diff }}</td><td class="num">{{ r.ci }}</td><td class="num">{{ r.p }}</td></tr>
+{% endfor %}{% if b.b_minus_a %}<tr><td>pooled</td><td class="nw">mean over the models</td><td>{{ b.b_minus_a.contrast }}</td><td class="num">{{ b.b_minus_a.n }}</td><td class="num">{{ b.b_minus_a.diff }}</td><td class="num">{{ b.b_minus_a.ci }}</td><td class="num">{{ b.b_minus_a.p }}</td></tr>
+{% endif %}</tbody></table></div>
+{% if b.by_origin %}<p class="muted">H1 and H2 estimates for the tested tasks reused from Study 1 and the new ones (estimates only, no test, in no family).</p>
+<div class="scroll"><table{% if cls %} class="{{ cls }}"{% endif %}{% if ids %} id="tbl-fam-origin{{ sfx }}"{% endif %}><thead><tr><th>Hypothesis</th><th>Tasks</th><th class="num">tasks</th><th class="num">mean d<sub>t</sub></th><th class="num">95 % interval</th></tr></thead><tbody>
+{% for r in b.by_origin %}<tr><td>{{ r.id }}</td><td>{{ r.scope }}</td><td class="num">{{ r.n }}</td><td class="num">{{ r.diff }}</td><td class="num">{{ r.ci }}</td></tr>
+{% endfor %}</tbody></table></div>
+{% endif %}
+<p class="muted">Logistic mixed model (task random intercept, condition × model fixed; maximum likelihood){% if b.model_check.fitted %} over {{ b.model_check.n_tasks }} tasks and {{ b.model_check.n_runs }} runs, task SD {{ b.model_check.sigma }} on the logit scale{% if b.model_check.separated %}; separated cells (all runs correct or all wrong): {{ b.model_check.separated }}{% endif %}{% else %}: not fitted ({{ b.model_check.reason }}){% endif %}. Contrasts: mean over the models of the C coefficient minus the A (H1) or B (H2) coefficient, log-odds, Wald interval and p.</p>
+{% if b.model_check.fitted %}<div class="scroll"><table{% if cls %} class="{{ cls }}"{% endif %}{% if ids %} id="tbl-fam-model{{ sfx }}"{% endif %}><thead><tr><th>Contrast</th><th class="num">log-odds</th><th class="num">95 % interval</th><th class="num">p</th></tr></thead><tbody>
+{% for r in b.model_check.rows %}<tr><td>{{ r.id }}</td>{% if r.estimable %}<td class="num">{{ r.estimate }}</td><td class="num">{{ r.ci }}</td><td class="num">{{ r.p }}</td>{% else %}<td colspan="3">not estimable: {{ r.reason }}</td>{% endif %}</tr>
+{% endfor %}</tbody></table></div>
+{% endif %}
+{% if b.c_named %}<{{ sub }}>Exploratory: C_named (in no family)</{{ sub }}>
+<p class="muted">C_named − C per model on the tasks C_named ran; its comparison with C is confounded with time. MCP share: runs with at least one MCP call.</p>
+<div class="scroll"><table{% if cls %} class="{{ cls }}"{% endif %}{% if ids %} id="tbl-fam-named{{ sfx }}"{% endif %}><thead><tr><th>Model</th><th class="num">tasks</th><th class="num">mean difference</th><th class="num">95 % interval</th><th class="num">p</th><th class="num">MCP share C</th><th class="num">MCP share C_named</th></tr></thead><tbody>
+{% for r in b.c_named %}<tr><td class="nw">{{ r.model }}</td><td class="num">{{ r.n }}</td><td class="num">{{ r.diff }}</td><td class="num">{{ r.ci }}</td><td class="num">{{ r.p }}</td><td class="num">{{ r.mcp_c }}</td><td class="num">{{ r.mcp_named }}</td></tr>
+{% endfor %}</tbody></table></div>
+{% endif %}
+<{{ sub }}>Descriptive</{{ sub }}>
+<p class="muted">Per group (S1, S2, S3, K5), model and condition over the evaluable runs: share correct, confident-error rate (over the runs) and false-abstention rate (over n<sub>judged</sub>, the runs on a task with a determined parameter). K5 is reported here only.</p>
+<div class="scroll"><table{% if cls %} class="{{ cls }}"{% endif %}{% if ids %} id="tbl-fam-errors{{ sfx }}"{% endif %}><thead><tr><th>Group</th><th>Model</th><th>Condition</th><th class="num">runs</th><th class="num">correct</th><th class="num">confident error</th><th class="num">judged</th><th class="num">false abstention</th><th class="num">timeouts</th></tr></thead><tbody>
+{% for r in b.errors %}<tr><td>{{ r.group }}</td><td class="nw">{{ r.model }}</td><td>{{ r.condition }}</td><td class="num">{{ r.n_runs }}</td><td class="num">{{ r.accuracy }}</td><td class="num">{{ r.confident_error }}</td><td class="num">{{ r.n_judged }}</td><td class="num">{{ r.false_abstention }}</td><td class="num">{{ r.n_timeout }}</td></tr>
+{% endfor %}</tbody></table></div>
+{% if b.k5 %}<div class="scroll"><table{% if cls %} class="{{ cls }}"{% endif %}{% if ids %} id="tbl-fam-k5{{ sfx }}"{% endif %}><thead><tr><th>K5 model</th><th>Condition</th><th class="num">tasks</th><th class="num">mean task share</th><th class="num">runs correct</th></tr></thead><tbody>
+{% for r in b.k5 %}<tr><td class="nw">{{ r.model }}</td><td>{{ r.condition }}</td><td class="num">{{ r.n_tasks }}</td><td class="num">{{ r.rate }}</td><td class="num">{{ r.runs }}</td></tr>
+{% endfor %}</tbody></table></div>
+{% endif %}
+<p class="muted">Runs per model and condition: a timeout is evaluable and wrong in the family (missing in the sensitivity analysis); a run that is not evaluable is in no rate.{% if b.missing %} Planned runs without a row: {% for cell, n in b.missing.items() %}{{ cell }} {{ n }}{% if not loop.last %}, {% endif %}{% endfor %}.{% endif %}{% if b.model_ids %} Model ids mapped to aliases: {% for a, m in b.model_ids.items() %}{{ a }} → {{ m }}{% if not loop.last %}, {% endif %}{% endfor %}.{% endif %}{% if b.duplicates %} Repeated rows counted once: {{ b.duplicates }}.{% endif %}</p>
+<div class="scroll"><table{% if cls %} class="{{ cls }}"{% endif %}{% if ids %} id="tbl-fam-runs{{ sfx }}"{% endif %}><thead><tr><th>Model</th><th>Condition</th><th class="num">runs</th><th class="num">evaluable</th><th class="num">not evaluable</th><th class="num">timeouts</th><th class="num">timeout share</th></tr></thead><tbody>
+{% for r in b.runs %}<tr><td class="nw">{{ r.model }}</td><td>{{ r.condition }}</td><td class="num">{{ r.n_runs }}</td><td class="num">{{ r.n_evaluable }}</td><td class="num">{{ r.n_not_evaluable }}</td><td class="num">{{ r.n_timeout }}</td><td class="num">{{ r.timeout_share }}</td></tr>
+{% endfor %}</tbody></table></div>
 {% endfor %}
 {%- endmacro %}

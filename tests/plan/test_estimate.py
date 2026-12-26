@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+import pathlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -96,14 +97,70 @@ def test_a_class_without_own_samples_still_uses_the_mapped_class_and_its_factor(
     assert d_batch["mean_cost"] == pytest.approx(0.03)
 
 
-def test_last_directory_wins_per_model_and_condition(tmp_path):
+def test_all_directories_are_pooled_per_model_and_condition(tmp_path):
+    """Samples of the same model x condition from several run sets are pooled, not replaced by the last one.
+
+    Red before the fix: AssertionError: assert [(0.5, 10.0)] == [(0.01, 10.0), (0.5, 10.0)]"""
     a = write_scores(tmp_path / "run1", [row(HAIKU, c, "numerical", 0.01) for c in "ABC"])
     b = write_scores(tmp_path / "run1b", [row(HAIKU, "B", "numerical", 0.50)])
     samples, source = E.read_samples([a, b])
-    assert samples[(HAIKU, "B")]["numerical"] == [(0.50, 10.0)] and source[(HAIKU, "B")].endswith("run1b")
-    assert samples[(HAIKU, "A")]["numerical"] == [(0.01, 10.0)] and source[(HAIKU, "A")].endswith("run1")
+    assert samples[(HAIKU, "B")]["numerical"] == [(0.01, 10.0), (0.50, 10.0)]
+    assert [pathlib.Path(x).name for x in source[(HAIKU, "B")]] == ["run1", "run1b"]
+    assert samples[(HAIKU, "A")]["numerical"] == [(0.01, 10.0)]
+    assert [pathlib.Path(x).name for x in source[(HAIKU, "A")]] == ["run1"]
     table = {(r["model"], r["condition"]): r for r in E.pooled_table(samples, source)}
-    assert table[(HAIKU, "B")]["mean_cost"] == 0.50 and table[(HAIKU, "B")]["from"] == "run1b"
+    assert table[(HAIKU, "B")]["mean_cost"] == pytest.approx(0.255) and table[(HAIKU, "B")]["n"] == 2
+    assert table[(HAIKU, "B")]["from"] == "run1+run1b" and table[(HAIKU, "A")]["from"] == "run1"
+
+
+def test_each_run_is_pooled_once_whatever_the_folders_overlap(tmp_path):
+    """A folder named twice, a link to it, a copy of its scores (a rescore of the same transcripts) and a folder nested
+    in another all count each run once: real paths are resolved, and a row whose run_id and transcript_sha256 were
+    already read is skipped. Rows without either keep counting (an older scores.csv); another transcript of the same
+    run_id is another sample. The runner's --cost-samples reads the same function.
+
+    Red before the fix (the folder named twice): AssertionError: assert [(0.01, 10.0)... (0.02, 10.0)] ==
+    [(0.01, 10.0), (0.02, 10.0)]"""
+    cols = [*COLS, "run_id", "transcript_sha256"]
+
+    def write(path, rows):
+        path.mkdir(parents=True, exist_ok=True)
+        with open(path / "scores.csv", "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=cols)
+            w.writeheader()
+            for r in rows:
+                w.writerow({c: r.get(c, "") for c in cols})
+        return path
+
+    runs = [{**row(HAIKU, "A", "numerical", cost), "task_id": f"t{i}", "run_id": f"{HAIKU}/A/medium/t{i}-k1",
+             "transcript_sha256": f"{i:064x}"} for i, cost in enumerate((0.01, 0.02))]
+    d = write(tmp_path / "pilot", runs)
+    link = tmp_path / "link"
+    link.symlink_to(d, target_is_directory=True)
+    copy = write(tmp_path / "rescore" / "pilot", runs)
+    nested = write(d / "sub", runs[:1])
+    once = [(0.01, 10.0), (0.02, 10.0)]
+    for dirs in ([d, d], [d, link], [d, copy], [d, nested], [tmp_path / "rescore" / ".." / "pilot", d]):
+        samples, _source = E.read_samples(dirs)
+        assert samples[(HAIKU, "A")]["numerical"] == once, dirs
+    other = write(tmp_path / "rerun", [{**runs[0], "transcript_sha256": "f" * 64, "cost_usd": 0.05}])
+    samples, _ = E.read_samples([d, other])
+    assert samples[(HAIKU, "A")]["numerical"] == [*once, (0.05, 10.0)]
+    bare = write_scores(tmp_path / "old", [row(HAIKU, "A", "numerical", 0.03)])
+    samples, _ = E.read_samples([bare, bare])
+    assert samples[(HAIKU, "A")]["numerical"] == [(0.03, 10.0)]  # the same folder twice: once
+    from tsbench.run import runner
+    assert runner.read_cost_samples([d, copy, link]) == {(HAIKU, "A"): [0.01, 0.02]}
+
+
+def test_cost_samples_is_an_alias_of_from_runs(tmp_path, capsys):
+    d = write_scores(tmp_path / "r", [row(HAIKU, "A", c, 0.02) for c in ("numerical", "closed_form")])
+    path = tmp_path / "plan.jsonl"
+    P.write_plan(make_plan(), path, markdown=False)
+    assert E.main(["--plan", str(path), "--cost-samples", str(d)]) == 0
+    via_alias = capsys.readouterr().out
+    assert E.main(["--plan", str(path), "--from-runs", str(d)]) == 0
+    assert capsys.readouterr().out == via_alias
 
 
 def test_the_tetrahedral_subtype_is_its_own_class(tmp_path):
@@ -371,7 +428,7 @@ def test_report_text_is_the_printed_estimate(tmp_path):
     assert got == [
         f"plan {pid}: split pilot, 32 runs, models 2, conditions A,B, efforts medium, k = 1",
         "",
-        "measured (model x condition: n runs, mean and p90 USD per run, mean wall s, source directory)",
+        "measured (model x condition: n runs, mean and p90 USD per run, mean wall s, source directories)",
         "  claude-haiku-5-5    A  n=3   mean=0.0533 p90=0.0880 wall=10.0s  run1  "
         "classes {'closed_form': 1, 'numerical': 2}",
         "  claude-haiku-5-5    B  n=1   mean=0.0300 p90=0.0300 wall=0.0s  run1  classes {'numerical': 1}",
@@ -448,8 +505,31 @@ def test_cli_help_names_the_command_and_every_option(capsys, monkeypatch):
     assert ("Cost and wall-time estimate of a run plan from the runs already measured. No API call, no model call."
             in out)
     assert "Samples are the rows" not in out, "only the first paragraph of the docstring"
-    for help_text in ("--from-runs FROM_RUNS [FROM_RUNS ...] runs directories with scores.csv; the last one wins "
-                      "per model x condition",
+    for help_text in ("--from-runs, --cost-samples FROM_RUNS [FROM_RUNS ...] runs directories with scores.csv; "
+                      "their samples are pooled per model x condition",
                       "--detail also list the class mean behind every model x condition x class",
                       "--json JSON also write the numbers to this file"):
         assert help_text in out, help_text
+
+
+@pytest.mark.parametrize("version", ["v2", "v3"])
+@pytest.mark.parametrize("split", ["pilot", "confirmatory"])
+def test_every_task_class_of_every_task_set_has_a_measured_class(split, version):
+    """Red before the v3 classes were added: `plan estimate` on a v3 plan stopped with "KeyError: 'K4_crossover_freeC'"
+    (estimate.py, `MEASURED_CLASS[r["task_class"]]`) when the measured runs held no sample of that class."""
+    missing = {t["class"] for t in load(split, version)} - set(E.MEASURED_CLASS)
+    assert not missing
+
+
+def test_a_v3_class_without_samples_is_priced_from_the_pooled_runs_without_a_factor(tmp_path):
+    """A v3 class is its own measured class; with no sample of it, the pooled mean of the model x condition (n=0)."""
+    d = write_scores(tmp_path / "r", [row(HAIKU, "A", "K1_anchor", 0.02), row(HAIKU, "A", "K1_anchor", 0.04)])
+    samples, _source = E.read_samples([d])
+    spec = {"split": "pilot", "models": [HAIKU], "conditions": ["A"], "efforts": ["medium"], "k": 1,
+            "budget_usd": 10.0, "limit": None, "task_set": "v3"}
+    tasks = [t for t in load("pilot", "v3") if t["class"] in {"K1_anchor", "K4_crossover_freeC"}]
+    plan = P.build_plan(tasks, spec, pins=P.live_pins(None), created_utc="2026-11-30T00:00:00+00:00")
+    res = E.estimate(plan.runs, samples)
+    k4 = res["detail"][(HAIKU, "A", "K4_crossover_freeC")]
+    assert (k4["measured_class"], k4["n_samples"], k4["factor"]) == ("K4_crossover_freeC", 0, 1.0)
+    assert k4["mean_cost"] == pytest.approx(0.03)

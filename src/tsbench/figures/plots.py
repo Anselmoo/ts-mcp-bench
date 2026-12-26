@@ -7,7 +7,7 @@ import math
 
 from matplotlib.ticker import AutoMinorLocator, FixedLocator, FuncFormatter, NullLocator
 
-from tsbench.core.intervals import cluster_bootstrap, wilson
+from tsbench.core.intervals import clopper_pearson, cluster_bootstrap, wilson
 from tsbench.figures import data
 from tsbench.figures.render import Built, Context, condition_key, condition_style, footer_text, reserve, setup
 
@@ -19,19 +19,26 @@ MIN_BOOTSTRAP_TASKS = 5  # a task bootstrap over fewer clusters is degenerate (o
 
 # ------------------------------------------------------------------------------------------------ statistics of a cell
 def interval_method(rows, method: str) -> str:
-    """The interval `share` uses for these rows: the bootstrap only from `MIN_BOOTSTRAP_TASKS` tasks on."""
+    """The interval `share` uses for these rows: the bootstrap only from `MIN_BOOTSTRAP_TASKS` tasks on, and not when
+    every run is correct or every run wrong: every resample then gives the same share and the bootstrap collapses to
+    one point, so the exact Clopper-Pearson interval over the runs is used ("clopper-pearson")."""
     if method == "bootstrap" and len(data.per_task(rows)) >= MIN_BOOTSTRAP_TASKS:
-        return "bootstrap"
+        k = sum(bool(r["correct"]) for r in rows)
+        return "clopper-pearson" if k in (0, len(rows)) else "bootstrap"
     return "wilson"
 
 
 def _fallback_notes(source, ci: str) -> list[str]:
     """One note when `--ci bootstrap` left cells on the Wilson interval for want of tasks."""
     n = sum(r["ci_method"] == "wilson" for r in source)
-    if ci != "bootstrap" or n == 0:
+    exact = sum(r["ci_method"] == "clopper-pearson" for r in source)
+    if ci != "bootstrap":
         return []
-    return [f"{n} of {len(source)} cells have fewer than {MIN_BOOTSTRAP_TASKS} tasks: their bar is the Wilson "
-            f"interval (ci_method wilson), not the bootstrap"]
+    return ([f"{n} of {len(source)} cells have fewer than {MIN_BOOTSTRAP_TASKS} tasks: their bar is the Wilson "
+             f"interval (ci_method wilson), not the bootstrap"] if n else []) + (
+        [f"{exact} of {len(source)} cells have every run correct or every run wrong: the bootstrap would collapse to "
+         "one point, so their bar is the exact Clopper-Pearson interval over runs (ci_method clopper-pearson)"]
+        if exact else [])
 
 
 def effective_ci(source, ci: str) -> tuple[dict, str]:
@@ -54,9 +61,12 @@ def share(rows, method: str):
     `MIN_BOOTSTRAP_TASKS` tasks on."""
     n = len(rows)
     k = sum(r["correct"] for r in rows)
-    if interval_method(rows, method) == "bootstrap":
+    how = interval_method(rows, method)
+    if how == "bootstrap":
         tasks = data.per_task(rows)
         lo, hi = cluster_bootstrap([sum(r["correct"] for r in rs) for _t, rs in tasks], [len(rs) for _t, rs in tasks])
+    elif how == "clopper-pearson":
+        lo, hi = clopper_pearson(k, n)
     else:
         lo, hi = wilson(k, n)
     return 100.0 * k / n, 100.0 * lo, 100.0 * hi
@@ -139,10 +149,21 @@ CAP1 = ("Share of correct answers per model and condition (dot: share, bar: 95 %
         "(different task mixes and k), so compare conditions within a model.")
 
 
+DESCRIPTIVE_CLASSES = ("K5_undetermined",)  # Study 2: reported descriptively only, never pooled into a headline
+
+
+def headline_rows(rows) -> list[dict]:
+    """The rows of the headline accuracy figure: every class that enters a test. K5 (Study 2, descriptive only) is
+    left out; accuracy_by_class shows it on its own row."""
+    return [r for r in rows if r.get("class") not in DESCRIPTIVE_CLASSES]
+
+
 def accuracy_by_model(ctx: Context) -> Built:
     plt, jfs = setup(ctx.theme)
-    _require(ctx.rows, "accuracy_by_model")
-    cell_rows = data.group_by(ctx.rows, "model", "condition")
+    rows_in = headline_rows(ctx.rows)
+    left_out = len(ctx.rows) - len(rows_in)
+    _require(rows_in, "accuracy_by_model")
+    cell_rows = data.group_by(rows_in, "model", "condition")
     models = sorted({m for m, _c in cell_rows}, key=data.model_key)
     cells, source = {}, []
     for (m, c), rows in sorted(cell_rows.items(), key=lambda kv: (data.model_key(kv[0][0]), kv[0][1])):
@@ -174,7 +195,9 @@ def accuracy_by_model(ctx: Context) -> Built:
     ci, label = effective_ci(source, ctx.ci)
     return Built(fig, cols, source, CAP1.format(ci=label), ci=ci,
                  notes=["models with HTTP 429 / API-error runs: those runs are excluded, not counted wrong",
-                        *_fallback_notes(source, ctx.ci)])
+                        *_fallback_notes(source, ctx.ci),
+                        *([f"{left_out} runs of K5 (descriptive only, in no test) are not in this figure; "
+                           "accuracy_by_class shows K5 on its own"] if left_out else [])])
 
 
 # ------------------------------------------------------------------------------------------------ accuracy_by_class

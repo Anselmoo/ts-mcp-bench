@@ -112,8 +112,9 @@ def test_bash_script_takes_the_first_python_heredoc():
 def test_bash_script_needs_a_bash_tool_call_with_a_command():
     body = ["a = 1", "b = 2", "c = 3", "d = 4"]
     assert listing.bash_script([]) is None
-    assert listing.bash_script([_bash(_heredoc(body), name="bash")]) is None
-    assert listing.bash_script([_bash(_heredoc(body), name="BASH")]) is None
+    # H-B6: the shell tool in any case is the shell tool (Study 1 skipped "bash", which the CLI ran)
+    assert listing.bash_script([_bash(_heredoc(body), name="bash")]) == body
+    assert listing.bash_script([_bash(_heredoc(body), name="BASH")]) == body
     assert listing.bash_script([_bash(_heredoc(body), name="Shell")]) is None
     assert listing.bash_script([{"name": "Bash"}]) is None
     assert listing.bash_script([{"name": "Bash", "input": None}]) is None

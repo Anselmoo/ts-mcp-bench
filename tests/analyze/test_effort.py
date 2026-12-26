@@ -192,7 +192,8 @@ def test_the_coefficient_of_variation(values, want):
 
 
 def _run_row(model="m", condition="B", level="medium", task="P-numerical-01", cls="numerical", **kw):
-    return {"model": model, "condition": condition, "effort": level, "task_id": task, "class": cls, "correct": None,
+    return {"model": model, "condition": condition, "effort": level, "effort_used": level, "task_id": task,
+            "class": cls, "correct": None,
             "timed_out": None, "cost_unknown": None, "thinking_tokens": None, "output_tokens": None,
             "wall_time_s": None, "num_turns": None, "thinking_s": None, "tool_s": None, "failed_step_s": None, **kw}
 
@@ -215,9 +216,11 @@ def test_the_groups_of_runs_are_exact():
                            "thinking_share_of_wall", "tool_share_of_wall", "failed_step_share_of_wall",
                            "n_tasks", "n_unanimous", "unanimity_rate", "mean_pairwise_agreement", "median_cv_dq"))
     assert effort._groups(rows, consistency) == [
-        {**empty, "model": "a", "condition": "C", "effort": "high", "n_runs": 1, "n_correct": 0, "n_timeout": 0,
+        {**empty, "model": "a", "condition": "C", "effort": "high", "effort_used": "high", "n_runs": 1, "n_correct": 0,
+         "n_timeout": 0,
          "n_cost_unknown": 0},
-        {"model": "m", "condition": "B", "effort": "medium", "n_runs": 4, "n_correct": 2, "n_timeout": 1,
+        {"model": "m", "condition": "B", "effort": "medium", "effort_used": "medium", "n_runs": 4, "n_correct": 2,
+         "n_timeout": 1,
          "n_cost_unknown": 1,
          "rank_corr_thinking_correct": pytest.approx(effort._rank_corr(rows[:4])),
          "thinking_share_of_wall": pytest.approx(0.1), "tool_share_of_wall": pytest.approx(0.2),
@@ -236,9 +239,11 @@ def test_the_rows_per_task_are_exact():
             _run_row(timed_out=False, thinking_tokens=None, wall_time_s=20.0),
             _run_row(model="a", condition="C", level="high", task="P-crossover-01", cls="crossover", correct=True)]
     assert effort._tasks(rows) == [
-        {"model": "a", "condition": "C", "effort": "high", "task_id": "P-crossover-01", "class": "crossover", "k": 1,
-         "n_correct": 1, "unanimous": True, "n_timeout": 0, "median_thinking_tokens": None,
+        {"model": "a", "condition": "C", "effort": "high", "effort_used": "high", "task_id": "P-crossover-01",
+         "class": "crossover", "k": 1, "n_correct": 1, "unanimous": True, "n_timeout": 0,
+         "median_thinking_tokens": None,
          "cv_thinking_tokens": None, "median_wall_time_s": None},
-        {"model": "m", "condition": "B", "effort": "medium", "task_id": "P-numerical-01", "class": "numerical",
+        {"model": "m", "condition": "B", "effort": "medium", "effort_used": "medium", "task_id": "P-numerical-01",
+         "class": "numerical",
          "k": 3, "n_correct": 1, "unanimous": False, "n_timeout": 1, "median_thinking_tokens": 200.0,
          "cv_thinking_tokens": pytest.approx(2 ** 0.5 * 100 / 200), "median_wall_time_s": 20.0}]

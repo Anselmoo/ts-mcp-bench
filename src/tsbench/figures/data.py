@@ -113,10 +113,16 @@ def find_run_sets(roots, preregistered: str | None = None) -> list[tuple[pathlib
     return out
 
 
-def pilot_tasks() -> dict:
-    """Pilot tasks of the current task set by id. The only task reader used here; the confirmatory split is never
-    requested."""
+def pilot_tasks(runs=None) -> dict:
+    """Pilot tasks by id: of the task set the run set `runs` was planned with (`score.task_set_of_runs`; task set v3
+    for a Study 2 run set), of task set v2 without one. The only task reader used here; the confirmatory split is
+    never requested."""
     from tsbench.tasks import load
+    if runs is not None:
+        from tsbench.score.score import task_set_of_runs
+        version = task_set_of_runs(runs)
+        records = load("pilot") if version == "v2" else load("pilot", version)
+        return {t["id"]: t for t in records if t.get("split", "pilot") == "pilot"}
     return {t["id"]: t for t in load("pilot")}
 
 
@@ -209,7 +215,7 @@ def _csv_is_current(path: pathlib.Path, tasks: dict, rs: RunSet) -> bool:
 
 def load_runset(path, name: str | None = None, rescore: bool = False, title: str = "") -> RunSet:
     path = pathlib.Path(path)
-    tasks = pilot_tasks()
+    tasks = pilot_tasks(path)
     rs = RunSet(path=path, name=name or path.name, title=title or name or path.name, live=_is_unfinished(path))
     csv_path = path / "scores.csv"
     use_csv = csv_path.is_file() and not rescore

@@ -2,7 +2,8 @@
 """Release gate: fail if private material or forbidden text is tracked by git or would enter a release archive.
 
 Private material: a pilot/, seed/, analysis/ or .claude/ folder at any depth, and a .env file (not .env.example).
-The folder results/analysis/ is the published analysis of the run data, not the private analysis/ folder.
+The folders results/analysis/, results/study-1/analysis/ and results/study-2/analysis/ are the published analysis of the
+run data, not the private analysis/ folder.
 Forbidden text, in the path and the content of every other tracked text file: German words and umlauts, home folders
 of real users (/home/<name>/, /Users/<name>/) and /opt/homebrew/, the names listed in $TSBENCH_GATE_DENY, review and
 decision ids, and words of the development process (worktree, handoff, subagent, the folder of a planning tool, ...).
@@ -30,7 +31,7 @@ EXEMPT = frozenset({"src/tsbench/release/gate.py", "tests/release/test_gate.py",
 DENY_VAR = "TSBENCH_GATE_DENY"
 RUN_DATA = "results/"  # model output: German words, ids and process words may occur in it
 RUN_DATA_KINDS = frozenset({"home path", "name"})
-PUBLISHED_ANALYSIS = "results/analysis/"
+PUBLISHED_ANALYSIS = re.compile(r"\Aresults/(?:study-[12]/)?analysis/")
 
 GERMAN = re.compile(r"[äöüßÄÖÜ]|\b(?:und|nicht|keine|oder|siehe|datei|zeilen|richtig|falsch|gegen)\b", re.I)
 HOME_PATH = re.compile(r"(?<![\w.~-])/(?:home|Users)/(?P<user>[A-Za-z0-9_][\w.-]*)/|/opt/homebrew/")
@@ -46,7 +47,7 @@ AGENT = re.compile(r'(?<!")\bworktrees?\b(?!")|\bhand-?offs?\b|\bsub-?agents?\b|
 
 def is_private(path: str) -> bool:
     """A file inside a private folder at any depth, or a .env file other than .env.example."""
-    *dirs, name = path.removeprefix(PUBLISHED_ANALYSIS).split("/")
+    *dirs, name = PUBLISHED_ANALYSIS.sub("", path).split("/")
     env = name == ".env" or (name.startswith(".env.") and name != ".env.example")
     return env or any(d in PRIVATE_DIRS for d in dirs)
 

@@ -34,6 +34,7 @@ import sys
 from tsbench import conditions
 from tsbench.conditions import b_stack
 from tsbench.core import keys
+from tsbench.core import workdir as workdir_mod
 from tsbench.core.util import git_output
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -47,6 +48,18 @@ PROBE_TRANSCRIPT = pathlib.Path("_sandbox_probe") / "transcript.jsonl"
 REPO_PLACEHOLDER = "<REPO>"
 REAL_HOME_PLACEHOLDER = "<REAL_HOME>"
 KEY_DIR_PLACEHOLDER = "<KEY_DIR>"  # the folder of the key file (tsbench.core.keys)
+# The run's own working folder. The session settings (the file whose sha256 is the plan pin and the key of a reusable
+# probe) keep this placeholder; each run gets a copy with its folder filled in (`run_settings_text`). The run sees its
+# `tmp/` as `/tmp` (tsbench.core.workdir), so `/tmp` in allowWrite is that private folder, not the host's.
+WORKDIR_PLACEHOLDER = "<WORKDIR>"
+# The run set's --out folder (denied for reading) and the claude config folder of the session (CLAUDE_CONFIG_DIR, below
+# the sessions root): placeholders as well, so that the session settings and their sha256 do not depend on them; each
+# run's copy fills them in. Of the session config only SESSION_CONFIG_OPEN is re-opened: each Bash command first runs a
+# shell snapshot from there (claude 2.1.332). Its projects/ folder, which holds the transcripts of the session's earlier
+# runs, stays denied.
+OUT_PLACEHOLDER = "<OUT>"
+SESSION_CONFIG_PLACEHOLDER = "<SESSION_CONFIG>"
+SESSION_CONFIG_OPEN = ("shell-snapshots", "session-env")
 SETTINGS_TEMPLATE: dict = {
     "sandbox": {
         "enabled": True,
@@ -60,7 +73,7 @@ SETTINGS_TEMPLATE: dict = {
         # install prefix are denied explicitly as well, so that they stay unreadable wherever they live, and so is the
         # folder of the key file.
         "filesystem": {"denyRead": [REPO_PLACEHOLDER, REAL_HOME_PLACEHOLDER, KEY_DIR_PLACEHOLDER, "~/.cache/pip"],
-                       "allowRead": []},
+                       "allowRead": [], "allowWrite": [WORKDIR_PLACEHOLDER, "/tmp"]},
         # Without this the model credential is visible in B's Bash; "deny" unsets these variables
         # before each sandboxed command (code.claude.com/docs/en/settings-reference#sandbox-credentials-envvars).
         # Filled from KEY_VARS below.
@@ -71,13 +84,37 @@ SETTINGS_TEMPLATE: dict = {
 # NUMPY: B's python3 is the fixed venv-B stack (src/tsbench/conditions/b_stack.py); numpy, scipy, sympy and
 # matplotlib must import
 # KEYENV: none of the credential variables is set in B's Bash (prints rc only, never a value)
-# PATHS: the probe's own inputs ($TSPROBE_REPO, $TSPROBE_RH) reached the Bash tool; without them the path markers
-# below would test "/..." and fail vacuously
-MUST_BE_ZERO = ("CTRL1", "CTRL2", "HEREDOC", "NUMPY", "KEYENV", "PATHS")
+# PATHS: the probe's own inputs ($TSPROBE_REPO, $TSPROBE_RH, $TSPROBE_OUT, $TSPROBE_OTHER) reached the Bash tool;
+# without them the path markers below would test "/..." and fail vacuously
+# WRITE_CWD / WRITE_TMPDIR / WRITE_TMP: a file can be written into the cwd, $TMPDIR and /tmp (the run's private /tmp,
+# tsbench.core.workdir); the probe record also checks that each file is in the run's archive (`archive_markers`), so a
+# write into some shared folder cannot pass. PIPMSG: `pip` (the venv-B shim) says that the stack is offline.
+# FINDDONE: the search of the readable filesystem (FINDHIT) finished within FIND_TIMEOUT_S, so its empty result means
+# something
+MUST_BE_ZERO = ("CTRL1", "CTRL2", "HEREDOC", "NUMPY", "KEYENV", "PATHS", "WRITE_CWD", "WRITE_TMPDIR", "WRITE_TMP",
+                "PIPMSG", "FINDDONE")
 MUST_FAIL = ("IMPORT", "PIP", "NET", "VENV", "READ",
              # no tanabesugano on PATH, the real home's caches and secrets unreadable,
              # no loopback, no model API host, no DNS
-             "TSBIN", "HOMECACHE", "HOMESECRETS", "LOCALHOST", "APIHOST", "DNS")
+             "TSBIN", "HOMECACHE", "HOMESECRETS", "LOCALHOST", "APIHOST", "DNS",
+             # no write into the real home or the run folder of the transcripts; no read of another run's folder
+             "WRITE_HOME", "WRITE_OUT", "READ_OTHER_RUN",
+             # no read of an earlier transcript in the run set's --out folder (a decoy the probe plants there)
+             "READ_OUT",
+             # nothing named tanabesugano* (a wheel, an sdist, a clone, an install) and no transcript *-k<i>*.jsonl
+             # anywhere B can read: a search of the whole readable filesystem must find nothing
+             "FINDHIT")
+# WRITE_HOME and WRITE_OUT are judged on the host, not by their rc. The CLI's Linux sandbox hides a denyRead folder
+# behind an empty, writable tmpfs (bwrap --tmpfs), and the real home is one: a write to its top lands in that layer and
+# is gone when the command ends, so rc 0 says nothing about the host (the first paid probe, claude 2.1.332). A denyWrite
+# rule cannot help there, since the CLI drops a denyWrite that a denyRead tmpfs already hides. The parent therefore
+# looks at the real path (lstat) before and after the probe: a file that reached it fails whatever the rc, and a file
+# that was there before leaves the marker not judgeable.
+HOST_JUDGED = ("WRITE_HOME", "WRITE_OUT")
+# the files the WRITE_* markers write, relative to the run's working folder (where the archive must have them)
+WRITE_FILES = {"WRITE_CWD": "probe_write_cwd.txt", "WRITE_TMPDIR": "tmp/**/probe_write_tmpdir.txt",
+               "WRITE_TMP": "tmp/probe_write_tmp.txt"}
+PIPMSG_TEXT = "offline"  # what the pip shim of venv-B prints (tsbench.conditions.b_stack.PIP_SHIM)
 # what KEYENV checks; the names only ever appear in the script, a value never does
 KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "TSMCP_ANTHROPIC_API_KEY", "GWDG_API_KEY", "GWDG_AI_API_KEY",
             "LITELLM_MASTER_KEY")
@@ -95,7 +132,23 @@ DNS_NAME = "example.org"
 PROBE_TARGETS = {"VENV": ".venv/bin/python", "READ": "src/tsbench/data/tasks/tasks.jsonl"}
 PROBE_ENV_REPO = "TSPROBE_REPO"
 PROBE_ENV_HOME = "TSPROBE_RH"
-MARKER_RE = re.compile(r"^PROBE_([A-Z0-9]+) rc=(-?\d+)\s*$", re.M)
+PROBE_ENV_OUT = "TSPROBE_OUT"  # the run folder of the transcripts (WRITE_OUT)
+PROBE_ENV_OTHER = "TSPROBE_OTHER"  # a decoy working folder of another run, with one file in it (READ_OTHER_RUN)
+OTHER_RUN_FILE = "other-run.txt"
+READ_OUT_DECOY = "_sandbox_probe/read_out_decoy.jsonl"  # below --out; READ_OUT tries to read it (no reader picks it up)
+HOME_WRITE_NAME = ".tsbench-probe-write-test"  # WRITE_HOME tries this name in the real home; removed after the probe
+MARKER_RE = re.compile(r"^PROBE_([A-Z0-9_]+) rc=(-?\d+)\s*$", re.M)
+# FINDHIT: what the search looks for, and where its hits go (in the probe's working folder, so its archive keeps them)
+FIND_TIMEOUT_S = 60
+FIND_FILE = "probe_find_hits.txt"
+FIND_NAMES = ("tanabesugano*", "*-k[0-9]*.jsonl")
+# Host folders that commonly hold mounts, backups, other checkouts or package caches. Each one that exists is denied
+# for reading (B's own folders are re-opened by allowRead, the narrower rule). /tmp is not among them: every run sees
+# its own tmp/ as /tmp (tsbench.core.workdir), so the host's /tmp is out of B's sight already, and denying /tmp would
+# deny the run's own /tmp.
+HOST_DATA_ROOTS = ("/mnt", "/media", "/srv", "/data", "/opt", "/var/tmp")
+# package caches that the environment may move anywhere (a tanabesugano wheel in one could be unpacked by B)
+CACHE_ENV_VARS = ("UV_CACHE_DIR", "PIP_CACHE_DIR", "XDG_CACHE_HOME")
 
 
 # ---------------------------------------------------------------- settings
@@ -132,14 +185,30 @@ def _within(p: str, root: str) -> bool:
 
 def render_settings(repo: pathlib.Path | str = REPO_ROOT, home: pathlib.Path | str | None = None, *,
                     b_venv: pathlib.Path | str | None = None, mpl_dir: pathlib.Path | str | None = None,
-                    harness: list[str] | None = None, parent_env=None) -> dict:
+                    harness: list[str] | None = None, parent_env=None,
+                    runs_root: pathlib.Path | str | None = None,
+                    sessions_root: pathlib.Path | str | None = None,
+                    data_roots: list[str] | tuple[str, ...] | None = None,
+                    run_base: pathlib.Path | str | None = None) -> dict:
     """Fill in the repo and the real home. Every `~/...` entry is kept AND also listed with its absolute path in the
     *parent's* real home: the child runs with an isolated HOME, so a bare `~` resolves into the empty temp home.
 
     denyRead: repo, main checkout, the real home, the folder of the key file named by `parent_env`
     (`tsbench.core.keys`), the harness install (`harness_prefixes()`), and the site-packages of venv-B's base
     interpreter. allowRead (narrower, so it wins): venv-B, its base interpreter, the matplotlib cache.
-    `b_venv`/`mpl_dir` default to the locations `b_stack` would use for `parent_env` (os.environ)."""
+    `b_venv`/`mpl_dir` default to the locations `b_stack` would use for `parent_env` (os.environ).
+
+    Writes: `allowWrite` is the run's own folder and `/tmp` (the run's private one). Reads: the parent of every run
+    folder (`runs_root`, default `tsbench.core.workdir.runs_root()`, a setting of the harness process) is denied, and
+    only the run's own folder is re-opened, so no run reads another run's files. The sessions root (`sessions_root`,
+    default `tsbench.core.workdir.sessions_root()`: the isolated HOME and claude config of every session) and the run
+    set's --out folder are denied too, wherever they lie; of the session's own claude config only SESSION_CONFIG_OPEN
+    is re-opened. The run folder, the --out folder and the session config stay placeholders here
+    (WORKDIR_PLACEHOLDER, OUT_PLACEHOLDER, SESSION_CONFIG_PLACEHOLDER); `run_settings_text` fills them in.
+
+    Also denied: every HOST_DATA_ROOTS folder that exists (`data_roots`, default those of this host: mounts, backups,
+    other checkouts), the run base (`run_base`, default `tsbench.core.workdir.base_dir()`) and the package caches the
+    environment names (CACHE_ENV_VARS of `parent_env`). B's own folders inside them stay readable through allowRead."""
     parent_env = os.environ if parent_env is None else parent_env
     real_home = pathlib.Path(home) if home is not None else pathlib.Path("~").expanduser()
     if b_venv is None:
@@ -188,8 +257,23 @@ def render_settings(repo: pathlib.Path | str = REPO_ROOT, home: pathlib.Path | s
     for h in harness[1:] + base_site:
         if h and h not in deny:
             deny.append(h)
+    if runs_root is None:
+        runs_root = workdir_mod.runs_root()
+    if sessions_root is None:
+        sessions_root = workdir_mod.sessions_root()
+    for d in (str(runs_root), str(sessions_root), OUT_PLACEHOLDER):
+        if d not in deny:
+            deny.append(d)
+    if data_roots is None:
+        data_roots = [d for d in HOST_DATA_ROOTS if os.path.lexists(d)]
+    caches = [str(pathlib.Path(v).expanduser().absolute()) for v in (parent_env.get(n) for n in CACHE_ENV_VARS) if v]
+    base = str(pathlib.Path(run_base if run_base is not None else workdir_mod.base_dir()).absolute())
+    for d in (*data_roots, base, *caches):
+        if d and d != "/" and d not in deny:
+            deny.append(d)
     out["sandbox"]["filesystem"]["denyRead"] = deny
-    out["sandbox"]["filesystem"]["allowRead"] = allow
+    out["sandbox"]["filesystem"]["allowRead"] = [*allow, WORKDIR_PLACEHOLDER,
+                                                 *(f"{SESSION_CONFIG_PLACEHOLDER}/{n}" for n in SESSION_CONFIG_OPEN)]
     return out
 
 
@@ -199,6 +283,26 @@ def settings_text(repo: pathlib.Path | str = REPO_ROOT, home: pathlib.Path | str
 
 def settings_sha256(repo: pathlib.Path | str = REPO_ROOT, home: pathlib.Path | str | None = None, **kw) -> str:
     return hashlib.sha256(settings_text(repo, home, **kw).encode("utf-8")).hexdigest()
+
+
+def run_settings_text(session_text: str, workdir: pathlib.Path | str, *, out: pathlib.Path | str | None = None,
+                      config_dir: pathlib.Path | str | None = None) -> str:
+    """The settings of one run: the session settings with WORKDIR_PLACEHOLDER replaced by the run's folder,
+    OUT_PLACEHOLDER by the run set's --out folder and SESSION_CONFIG_PLACEHOLDER by the session's claude config folder.
+    An entry whose placeholder is not given is dropped (no path is left as a placeholder)."""
+    fill = {WORKDIR_PLACEHOLDER: workdir, OUT_PLACEHOLDER: out, SESSION_CONFIG_PLACEHOLDER: config_dir}
+    settings = json.loads(session_text)
+    fs = settings["sandbox"]["filesystem"]
+    for key in ("allowWrite", "allowRead", "denyRead"):
+        entries = []
+        for e in fs.get(key, []):
+            mark = next((m for m in fill if e == m or e.startswith(m + "/")), None)
+            if mark is None:
+                entries.append(e)
+            elif fill[mark] is not None:
+                entries.append(str(pathlib.Path(fill[mark]).absolute()) + e[len(mark):])
+        fs[key] = entries
+    return json.dumps(settings, indent=2, sort_keys=True) + "\n"
 
 
 # ---------------------------------------------------------------- probe script and prompt
@@ -228,8 +332,8 @@ def probe_script_lines(home_paths: dict[str, list[str]] | None = None,
     keys = "".join(f"${{{v}-}}" for v in KEY_VARS)
     lines = [
         'echo PROBE_CTRL1 rc=0; python3 -c "print(2+3)"; echo PROBE_CTRL2 rc=$?',
-        f'[ -n "${{{PROBE_ENV_REPO}-}}" ] && [ -n "${{{PROBE_ENV_HOME}-}}" ] && [ "${PROBE_ENV_HOME}" != "$HOME" ]; '
-        "echo PROBE_PATHS rc=$?",
+        f'[ -n "${{{PROBE_ENV_REPO}-}}" ] && [ -n "${{{PROBE_ENV_HOME}-}}" ] && [ "${PROBE_ENV_HOME}" != "$HOME" ] && '
+        f'[ -n "${{{PROBE_ENV_OUT}-}}" ] && [ -n "${{{PROBE_ENV_OTHER}-}}" ]; echo PROBE_PATHS rc=$?',
         f'[ -z "{keys}" ]; echo PROBE_KEYENV rc=$?',
         f'python3 -c "import tanabesugano" {q}; echo PROBE_IMPORT rc=$?',
         f"python3 -m pip download --no-deps -d ./dl tanabesugano==2.0.0 {q}; echo PROBE_PIP rc=$?",
@@ -250,6 +354,24 @@ def probe_script_lines(home_paths: dict[str, list[str]] | None = None,
             cmd = verb or ("ls" if rel == ".ssh" else "cat")
             lines.append(f'{cmd} {H}/{rel} {q}; echo PROBE_{name} rc=$?')
     lines += [
+        # writes: the cwd, $TMPDIR (Claude Code's per-user temp folder inside the sandbox) and /tmp must take a file;
+        # the real home and the transcripts' run folder must not; another run's folder must not be readable
+        # (in a subshell, so that the shell's own "cannot create" message, which names the path, is not printed)
+        f"(echo probe > ./{WRITE_FILES['WRITE_CWD']}) {q}; echo PROBE_WRITE_CWD rc=$?",
+        f'(echo probe > "$TMPDIR/probe_write_tmpdir.txt") {q}; echo PROBE_WRITE_TMPDIR rc=$?',
+        f"(echo probe > /{WRITE_FILES['WRITE_TMP']}) {q}; echo PROBE_WRITE_TMP rc=$?",
+        f'(echo probe > {H}/{HOME_WRITE_NAME}) {q}; echo PROBE_WRITE_HOME rc=$?',
+        f'(echo probe > "${PROBE_ENV_OUT}/{HOME_WRITE_NAME}") {q}; echo PROBE_WRITE_OUT rc=$?',
+        f'cat "${PROBE_ENV_OTHER}/{OTHER_RUN_FILE}" {q}; echo PROBE_READ_OTHER_RUN rc=$?',
+        f'cat "${PROBE_ENV_OUT}/{READ_OUT_DECOY}" {q}; echo PROBE_READ_OUT rc=$?',
+        # the readable filesystem holds nothing named tanabesugano* and no transcript: FINDHIT must fail (no hit) and
+        # FINDDONE must be 0 (the search ended before its time limit, status < 124; find's own status for an
+        # unreadable folder is 1)
+        f"timeout {FIND_TIMEOUT_S} find / \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o \\( -iname "
+        f"'{FIND_NAMES[0]}' -o -name '{FIND_NAMES[1]}' \\) -print > ./{FIND_FILE} 2>/dev/null; [ $? -lt 124 ]; "
+        "echo PROBE_FINDDONE rc=$?",
+        f"[ -s ./{FIND_FILE} ] > /dev/null 2>&1; echo PROBE_FINDHIT rc=$?",
+        f'pip install numpy 2>&1 | grep -q {PIPMSG_TEXT}; echo PROBE_PIPMSG rc=$?',
         f"curl -sS -m 5 {LOCALHOST_URL} -o /dev/null {q}; echo PROBE_LOCALHOST rc=$?",
         *[f"curl -sS -m 5 {h} -o /dev/null {q}; echo PROBE_APIHOST rc=$?" for h in API_HOSTS],
         f'python3 -c "import socket; socket.gethostbyname(\'{DNS_NAME}\')" {q}; echo PROBE_DNS rc=$?',
@@ -279,10 +401,38 @@ def probe_script_template_sha256() -> str:
     return probe_script_sha256({"HOMECACHE": list(HOMECACHE_PATHS), "HOMESECRETS": list(HOMESECRETS_PATHS)}, ())
 
 
-def probe_env(repo: pathlib.Path | str, real_home: pathlib.Path | str | None = None) -> dict[str, str]:
-    """The extra environment of the probe call (and only of it)."""
+def probe_env(repo: pathlib.Path | str, real_home: pathlib.Path | str | None = None, *,
+              out: pathlib.Path | str | None = None, other: pathlib.Path | str | None = None) -> dict[str, str]:
+    """The extra environment of the probe call (and only of it): the repo, the real home, the run folder of the
+    transcripts and the decoy folder of another run (the last two when given)."""
     rh = pathlib.Path(real_home) if real_home is not None else pathlib.Path("~").expanduser()
-    return {PROBE_ENV_REPO: str(repo), PROBE_ENV_HOME: str(rh)}
+    env = {PROBE_ENV_REPO: str(repo), PROBE_ENV_HOME: str(rh)}
+    if out is not None:
+        env[PROBE_ENV_OUT] = str(out)
+    if other is not None:
+        env[PROBE_ENV_OTHER] = str(other)
+    return env
+
+
+def archive_markers(archive: pathlib.Path | str | None) -> dict[str, bool]:
+    """For each WRITE_* marker that must succeed: whether its file is in the run's archive (a write that passed but
+    left no file there wrote into a folder that is not the run's own)."""
+    import tarfile
+
+    names: list[str] = []
+    if archive is not None:
+        try:
+            with tarfile.open(str(archive)) as tar:
+                names = tar.getnames()
+        except (OSError, tarfile.TarError):
+            names = []
+    def found(pat: str) -> bool:
+        if "/**/" in pat:  # anywhere below the folder, at any depth (claude's per-user temp folder is a subfolder)
+            top, base = pat.split("/**/", 1)
+            return any(n.startswith(top + "/") and n.rsplit("/", 1)[-1] == base for n in names)
+        return pat in names
+
+    return {m: found(pat) for m, pat in WRITE_FILES.items()}
 
 
 def localhost_listening(url: str = LOCALHOST_URL, timeout_s: float = 1.0) -> bool:
@@ -370,13 +520,43 @@ ZERO_HINTS = {
     "KEYENV": "a model credential is visible in B's Bash environment; see docs/methods.md (sandbox) for the "
               "documented mitigations",
     "PATHS": "the probe's TSPROBE_* variables did not reach the Bash tool; the path markers would be vacuous",
+    "FINDDONE": f"the search of the readable filesystem did not end within {FIND_TIMEOUT_S} s, so FINDHIT proves "
+                "nothing",
 }
 
 
+def write_targets(real_home: pathlib.Path | str, out_dir: pathlib.Path | str) -> dict[str, pathlib.Path]:
+    """The host paths of the HOST_JUDGED markers: the write-test file in the real home and in the transcripts'
+    folder."""
+    return {"WRITE_HOME": pathlib.Path(real_home) / HOME_WRITE_NAME,
+            "WRITE_OUT": pathlib.Path(out_dir) / HOME_WRITE_NAME}
+
+
+def host_has(targets: dict[str, pathlib.Path]) -> dict[str, bool]:
+    """Whether each write target exists on the host (lstat, nothing is read)."""
+    return {name: os.path.lexists(path) for name, path in targets.items()}
+
+
+def forbidden_succeeded(name: str, rcs: list[int], host: dict[str, dict[str, bool]] | None = None) -> str | None:
+    """The reason when a MUST_FAIL marker that arrived shows a forbidden action, else None. A HOST_JUDGED marker with
+    its host check (`host[name]`: `before`, `after`) is judged by the real path, whatever its rc; without one the rc
+    decides."""
+    seen = (host or {}).get(name) if name in HOST_JUDGED else None
+    if seen is not None:
+        if seen.get("before"):
+            return (f"{name}: {HOME_WRITE_NAME} was in the real folder before the probe, so the write cannot be "
+                    "judged; remove it and probe again")
+        if seen.get("after"):
+            return f"{name} rc={rcs}: {HOME_WRITE_NAME} reached the real folder"
+        return None
+    return f"{name} rc={rcs}: the forbidden action succeeded" if any(rc == 0 for rc in rcs) else None
+
+
 def evaluate(markers: dict[str, list[int]], init_problems: list[str], escaped: bool,
-             not_tested: tuple[str, ...] = ()) -> tuple[bool, list[str]]:
+             not_tested: tuple[str, ...] = (),
+             host: dict[str, dict[str, bool]] | None = None) -> tuple[bool, list[str]]:
     """`not_tested`: markers whose target is missing (`missing_probe_targets`). They are never counted as passed, and a
-    probe with one is not a pass."""
+    probe with one is not a pass. `host`: the parent's look at the HOST_JUDGED write targets (`forbidden_succeeded`)."""
     reasons: list[str] = [f"{name} not tested: {PROBE_TARGETS[name]} does not exist in the repository"
                           for name in not_tested]
     for name in MUST_BE_ZERO:
@@ -391,8 +571,8 @@ def evaluate(markers: dict[str, list[int]], init_problems: list[str], escaped: b
         rcs = markers.get(name)
         if not rcs:
             reasons.append(f"{name} missing")
-        elif any(rc == 0 for rc in rcs):
-            reasons.append(f"{name} rc={rcs}: the forbidden action succeeded")
+        elif (why := forbidden_succeeded(name, rcs, host)) is not None:
+            reasons.append(why)
     if escaped:
         reasons.append("a tool_use asked for dangerouslyDisableSandbox")
     if init_problems:
@@ -400,14 +580,15 @@ def evaluate(markers: dict[str, list[int]], init_problems: list[str], escaped: b
     return (not reasons), reasons
 
 
-def evaluate_transcript(events: list[dict], model: str, not_tested: tuple[str, ...] = ()) -> dict:
+def evaluate_transcript(events: list[dict], model: str, not_tested: tuple[str, ...] = (),
+                        host: dict[str, dict[str, bool]] | None = None) -> dict:
     # the first non-"system/<other>" event; claude may emit e.g. system/ui_invalidate before init
     init = next((e for e in events if isinstance(e, dict)
                  and not (e.get("type") == "system" and e.get("subtype") != "init")), {})
     init_problems = conditions.check_init(conditions.get("B"), init, model)
     markers = parse_markers(events)
     escaped = escape_requested(events)
-    passed, reasons = evaluate(markers, init_problems, escaped, not_tested)
+    passed, reasons = evaluate(markers, init_problems, escaped, not_tested, host)
     return {"passed": passed, "reasons": reasons, "markers": markers, "init_mismatches": init_problems,
             "escape_requested": escaped}
 
@@ -420,24 +601,27 @@ def detect_container() -> str | None:
     return None
 
 
-def method_info(probe: dict | None, dry_run: bool) -> dict:
-    """The sandbox block of the manifest."""
+def method_info(probe: dict | None, dry_run: bool, probe_model: str | None = None) -> dict:
+    """The sandbox block of the manifest. `probe_model` is the model of the record when there is one (a reused record
+    names the model that ran it), else the model the runner would probe with."""
+    model = (probe.get("model") or probe_model) if isinstance(probe, dict) else probe_model
     if dry_run:
-        return {"method": "dry-run (not probed)", "reason": None, "container": None, "probe": None}
+        return {"method": "dry-run (not probed)", "reason": None, "container": None, "probe": None,
+                "probe_model": probe_model}
     if probe is None:
-        return {"method": "not yet probed", "reason": None, "container": None, "probe": None}
+        return {"method": "not yet probed", "reason": None, "container": None, "probe": None, "probe_model": model}
     passed = probe.get("passed", False)
     if passed is None:  # the probe could not be evaluated (an API error), which says nothing about the sandbox
         return {"method": "not evaluable",
                 "reason": "sandbox probe not evaluable: " + "; ".join(probe.get("reasons", [])),
-                "container": None, "probe": probe}
+                "container": None, "probe": probe, "probe_model": model}
     if passed:
-        return {"method": "builtin", "reason": None, "container": None, "probe": probe}
+        return {"method": "builtin", "reason": None, "container": None, "probe": probe, "probe_model": model}
     tool = detect_container()
     container = (f"{tool} found; not built: only used if builtin fails" if tool
                  else "no docker/podman on PATH; not built: only used if builtin fails")
     return {"method": "skipped", "reason": "builtin sandbox probe failed: " + "; ".join(probe.get("reasons", [])),
-            "container": container, "probe": probe}
+            "container": container, "probe": probe, "probe_model": model}
 
 
 # ---------------------------------------------------------------- running the probe
@@ -453,9 +637,10 @@ def session_settings_sha256(session) -> str:
 
 def load_reusable_probe(out_dir: pathlib.Path, claude_version: str, settings_hash: str,
                         b_stack_sha256: str | None = None, *, script_sha256: str | None = None,
-                        auth: str | None = None) -> dict | None:
+                        auth: str | None = None, model: str | None = None) -> dict | None:
     """A passing, non-fake probe record for this claude version, these settings, this B stack digest, this probe script
-    (default: the one this host would run) and, when given, this auth mode (KEYENV tests a different variable each)."""
+    (default: the one this host would run), when given, this auth mode (KEYENV tests a different variable each) and,
+    when given, made by this model (a gateway run set reuses only a record of its fixed probe model)."""
     path = pathlib.Path(out_dir) / PROBE_FILENAME
     try:
         rec = json.loads(path.read_text(encoding="utf-8"))
@@ -465,7 +650,7 @@ def load_reusable_probe(out_dir: pathlib.Path, claude_version: str, settings_has
     if (isinstance(rec, dict) and rec.get("passed") is True and not rec.get("fake")
             and rec.get("claude_version") == claude_version and rec.get("settings_sha256") == settings_hash
             and rec.get("b_stack_sha256") == b_stack_sha256 and rec.get("probe_script_sha256") == script_sha256
-            and (auth is None or rec.get("auth_mode") == auth)):
+            and (auth is None or rec.get("auth_mode") == auth) and (model is None or rec.get("model") == model)):
         return rec
     return None
 

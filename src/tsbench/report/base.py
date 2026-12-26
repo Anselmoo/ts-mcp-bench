@@ -27,7 +27,7 @@ from tsbench.score.score import not_evaluable_reason
 
 __all__ = ["HARNESS", "MODEL_ORDER", "SPLITS", "as_bool", "as_number", "as_run_sets", "display_model", "is_claude",
            "is_true", "median", "median_of", "model_key", "not_evaluable", "pilot_hash", "run_split", "share",
-           "solved", "split_hash", "split_refusal", "split_tasks"]
+           "solved", "split_hash", "split_refusal", "split_tasks", "tasks_of_run_sets"]
 
 SPLITS = ("pilot", "confirmatory")  # the task splits a report reads; the pilot is the default
 
@@ -105,15 +105,49 @@ def share(rows: list[dict]) -> dict | None:
     ids = sorted({str(r.get("task_id") or "") for r in rows})
     num = [sum(is_true(r.get("correct")) for r in rows if str(r.get("task_id") or "") == t) for t in ids]
     den = [sum(1 for r in rows if str(r.get("task_id") or "") == t) for t in ids]
-    lo, hi = intervals.cluster_bootstrap(num, den)
+    lo, hi, method = share_bounds(num, den)
     k, n = sum(num), sum(den)
-    return {"k": k, "n": n, "tasks": len(ids), "p": k / n, "lo": lo, "hi": hi, "ids": ids}
+    return {"k": k, "n": n, "tasks": len(ids), "p": k / n, "lo": lo, "hi": hi, "ids": ids, "interval": method}
+
+
+def share_bounds(num, den) -> tuple[float, float, str]:
+    """The 95 % interval of sum(num) / sum(den) (fractions) and its method: the task-clustered bootstrap
+    (`core.intervals.cluster_bootstrap`, "task bootstrap"); when every run is correct or every run wrong every resample
+    gives the same share and that interval would collapse to one point, so the exact Clopper-Pearson interval over the
+    runs is given instead ("Clopper-Pearson over runs")."""
+    k, n = int(sum(num)), int(sum(den))
+    if n > 0 and k in (0, n):
+        lo, hi = intervals.clopper_pearson(k, n)
+        return lo, hi, "Clopper-Pearson over runs"
+    lo, hi = intervals.cluster_bootstrap(num, den)
+    return lo, hi, "task bootstrap"
 
 
 def as_run_sets(items: Iterable[RunSet | pathlib.Path | str]) -> list[RunSet]:
     """RunSet objects as they are; a plain folder becomes a run set named after it."""
     return [it if isinstance(it, RunSet) else RunSet(pathlib.Path(it).name, pathlib.Path(it).name, pathlib.Path(it))
             for it in items]
+
+
+def tasks_of_runs(runs, split: str = "pilot") -> dict:
+    """The task records of one split by id, from the task set the run set was planned with
+    (`tsbench.score.score.task_set_of_runs`; v2 without a plan that names one)."""
+    from tsbench.score.score import task_set_of_runs
+    from tsbench.tasks import load
+    version = task_set_of_runs(runs)
+    records = load(split) if version == "v2" else load(split, version)  # v2: the Study 1 call
+    return {t["id"]: t for t in records if t.get("split", split) == split}
+
+
+def tasks_of_run_sets(run_sets, split: str = "pilot") -> dict:
+    """The task records of one split by id from the task set the run sets were planned with (`tasks_of_runs`); the
+    v2 split without a run set. A page shows run sets of one task set: run sets of several raise ValueError."""
+    from tsbench.score.score import task_set_of_runs
+    sets = as_run_sets(run_sets or [])
+    versions = sorted({task_set_of_runs(rs.path) for rs in sets})
+    if len(versions) > 1:
+        raise ValueError(f"the run sets were planned with the task sets {', '.join(versions)}; one page shows one")
+    return tasks_of_runs(sets[0].path, split) if sets else split_tasks(split)
 
 
 def split_tasks(split: str = "pilot") -> dict:

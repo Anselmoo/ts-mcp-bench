@@ -219,8 +219,8 @@ def test_find_run_sets_refuses_a_sealed_split_unless_a_doi_is_given(tmp_path):
     for bad in (None, "", "not a doi", "10.12/x"):
         with pytest.raises(ValueError, match="refusing"):
             data.find_run_sets([root], bad)
-    found = data.find_run_sets([root], "preregistered at 10.5281/zenodo.1234")
-    assert [n for _p, n, _t in found] == ["open", "sealed"]
+    with pytest.raises(ValueError, match="refusing"):  # the whole value must be the DOI
+        data.find_run_sets([root], "preregistered at 10.5281/zenodo.1234")
     found = data.find_run_sets([root], "10.1234/x")
     assert [n for _p, n, _t in found] == ["open", "sealed"]
 

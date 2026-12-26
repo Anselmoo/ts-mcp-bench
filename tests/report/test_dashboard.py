@@ -833,7 +833,8 @@ def test_a_pilot_dashboard_keeps_its_wording_and_shows_no_tests(tmp_path):
 
 def test_cli_refuses_the_confirmatory_split_without_a_doi(tmp_path, monkeypatch, capsys):
     d = _confirmatory_set(tmp_path)
-    monkeypatch.setattr(dash, "load_tasks", lambda split="pilot": CTASKS if split == "confirmatory" else TASKS)
+    monkeypatch.setattr(dash, "load_tasks",
+                        lambda split="pilot", run_sets=None: CTASKS if split == "confirmatory" else TASKS)
     out = tmp_path / "site" / "dash.html"
     assert dash.main(["--runs", str(d), "--out", str(out)]) == 2  # the run set records the confirmatory split
     assert dash.main(["--runs", str(d), "--out", str(out), "--split", "confirmatory"]) == 2

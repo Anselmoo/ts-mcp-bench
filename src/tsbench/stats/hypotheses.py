@@ -1,4 +1,9 @@
-"""Hypothesis tests (H1-H4) of the MCP benchmark. Reuses the primitives in ``analysis.py``.
+"""Study 1 hypothesis tests (H1-H4) of the MCP benchmark. Reuses the primitives in ``analysis.py``.
+
+STUDY 1 ONLY. The preregistered analysis of Study 2 (task set v3) is `tsbench stats families` (stats/families.py,
+docs/methods.md section 1.2): one primary family H1 -> H2 -> H3a-c. This module refuses scores or rates of task set
+v3, so that no second primary family can be computed for Study 2. Its H1-H4 names are the Study 1 ones and do not
+mean the Study 2 hypotheses of the same names.
 
 Conditions: A = no tools, B = code interpreter (Bash), C = MCP.
 A RateTable maps (model, condition, effort) -> {task_id: per-task success rate}.
@@ -16,8 +21,10 @@ Descriptive efficiency: per model, metric (tokens, thinking tokens, seconds, cos
   MCP server and still pay for it in tokens or time; accuracy alone does not show that.
 
     tsbench stats hypotheses --rates <rates.csv> [--out <json>]
-    tsbench stats hypotheses --scores <scores.csv> ... [--rates <rates.csv>] --expect-tasks 55 [--models <m1,m2,...>]
+    tsbench stats hypotheses --scores <scores.csv> ... [--rates <rates.csv>] --expect-tasks <n> [--models <m1,m2,...>]
       [--out <json>]
+
+<n> is the size of the Study 1 confirmatory split, `len(tsbench.tasks.load("confirmatory", "v2"))`; `--help` prints it.
 
 Staged design: with --scores the tests use complete k layers only. Per family (primary: B and
 C; H1: A and C; H4: the effort sweep) L is the largest layer such that every task x cell of the family has a run at
@@ -43,7 +50,7 @@ import scipy
 from scipy import stats
 
 from tsbench.core.intervals import clopper_pearson  # noqa: F401  (re-exported)
-from tsbench.stats.analysis import bootstrap_ci, holm, paired_majority, paired_rates
+from tsbench.stats.analysis import bootstrap_ci, holm, paired_majority, paired_rates, wilcoxon_exact
 
 GRID = 9          # differences of per-task rates are rounded to this many decimals before any zero test or ranking
 MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")
@@ -94,13 +101,9 @@ def difference_in_differences(table: RateTable, a_hi, a_lo, b_hi, b_lo) -> tuple
 
 
 def wilcoxon_zero(d) -> float:
-    """Two-sided one-sample Wilcoxon p (Pratt zero handling); 1.0 if every difference is zero.
-    Differences are rounded to a fixed grid first: rates are counts / k, and equal differences (k = 3, 5, ...) can
-    differ in the last bit, which would decide the zeros and ties by rounding noise."""
-    d = np.round(np.asarray(d, dtype=float), GRID)
-    if d.size == 0 or np.all(d == 0):
-        return 1.0
-    return float(stats.wilcoxon(d, zero_method="pratt").pvalue)
+    """Two-sided one-sample exact Wilcoxon p (Pratt zero handling, `analysis.wilcoxon_exact`); 1.0 if every
+    difference is zero."""
+    return wilcoxon_exact(d)
 
 
 def _row(name, n, p, a, b, **extra) -> dict:
@@ -315,6 +318,26 @@ def layered(rows: list[dict], models=MODELS, effort: str = "medium", h4_models=H
     return {"layers": layers, "primary": prim, "secondary": sec}
 
 
+def study1_confirmatory_count() -> int:
+    """The number of tasks of the Study 1 confirmatory split (task set v2), read from the task file."""
+    from tsbench.tasks import load
+    return len(load("confirmatory", "v2"))
+
+
+def study2_task_ids() -> set[str]:
+    """The task ids of task set v3 (Study 2), both splits."""
+    from tsbench.tasks import load
+    return {t["id"] for split in ("pilot", "confirmatory") for t in load(split, "v3")}
+
+
+def _task_ids_of(paths) -> set[str]:
+    ids: set[str] = set()
+    for path in paths:
+        with open(path, newline="", encoding="utf-8") as fh:
+            ids |= {r.get("task_id", "") for r in csv.DictReader(fh)}
+    return ids
+
+
 def cost_per_correct(total_cost_usd: float, n_correct: int) -> float:
     return float("inf") if n_correct == 0 else total_cost_usd / n_correct
 
@@ -326,7 +349,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scores", nargs="+",
                     help="scores.csv files: tests on complete k layers only (staged design)")
     ap.add_argument("--expect-tasks", type=int, default=None, dest="expect_tasks",
-                    help="with --scores: tasks a complete layer must cover (confirmatory: 55)")
+                    help="with --scores: tasks a complete layer must cover (Study 1 confirmatory split: "
+                         f"{study1_confirmatory_count()})")
     ap.add_argument("--k-min", type=int, default=1, dest="k_min",
                     help="with --scores: a family is tested only with at least this many complete layers "
                          "(confirmatory: 3)")
@@ -343,6 +367,10 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if not a.rates and not a.scores:
         ap.error("give --rates and/or --scores")
+    if v3 := sorted(_task_ids_of([*(a.scores or []), *([a.rates] if a.rates else [])]) & study2_task_ids()):
+        print(f"these are Study 2 runs (task set v3, e.g. {v3[0]}): their preregistered analysis is "
+              "`tsbench stats families`; `stats hypotheses` is the Study 1 analysis", file=sys.stderr)
+        return 2
     models = tuple(dict.fromkeys(m.strip() for m in a.models.split(",") if m.strip()))
     if not models:
         ap.error("--models needs at least one model id")
@@ -368,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
                  if a.scores else "") + "; nothing written", file=sys.stderr)
         return 1
     res["family"] = a.family
-    # scipy's wilcoxon method selection depends on the version: record what the analysis ran with
+    # record the numerical environment the analysis ran with
     res["environment"] = {"python": platform.python_version(), "numpy": np.__version__, "scipy": scipy.__version__}
     for r in res["primary"] + res["secondary"] + res["efficiency"]:
         print(r)

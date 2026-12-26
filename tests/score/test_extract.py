@@ -45,7 +45,7 @@ def test_read_transcript_tool_result_with_image_has_no_payload_digits(tmp_path):
     ev = {"type": "user", "message": {"content": [
         {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "saved"}, img]}]}}
     tr = extract.read_transcript(_write(tmp_path / "t.jsonl", [json.dumps(ev)]))
-    assert tr.tool_results == [{"tool_use_id": "t1", "content": "saved\n[image]"}]
+    assert tr.tool_results == [{"tool_use_id": "t1", "content": "saved\n[image]", "is_error": False}]
 
 
 # ---------- huge integers ----------
@@ -91,7 +91,7 @@ def test_read_transcript_unhashable_tool_result_id_does_not_raise(tmp_path):
     ev = {"type": "user", "message": {"content": [
         {"type": "tool_result", "tool_use_id": ["x"], "content": "out"}]}}
     tr = extract.read_transcript(_write(tmp_path / "t.jsonl", [json.dumps(ev)]))
-    assert tr.tool_results == [{"tool_use_id": ["x"], "content": "out"}]
+    assert tr.tool_results == [{"tool_use_id": ["x"], "content": "out", "is_error": False}]
 
 
 def test_read_transcript_empty_or_missing_ids_never_merge_calls(tmp_path):
@@ -180,7 +180,8 @@ def test_read_transcript_blocks(tmp_path):
     assert tr.assistant_texts == ["one"]
     assert tr.tool_uses == [{"name": "Bash", "input": {"command": "ls"}, "id": "u1"},
                             {"name": "", "input": None, "id": "u2"}]
-    assert tr.tool_results == [{"tool_use_id": "u1", "content": "out"}, {"tool_use_id": "u2", "content": ""}]
+    assert tr.tool_results == [{"tool_use_id": "u1", "content": "out", "is_error": False},
+                               {"tool_use_id": "u2", "content": "", "is_error": False}]
 
 
 def test_read_transcript_is_lenient_about_bytes_and_encoding(tmp_path, io_spy):

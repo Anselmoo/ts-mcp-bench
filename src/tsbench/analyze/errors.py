@@ -233,7 +233,7 @@ def _exceptions(steps: list[dict]) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     runs, out, split = arguments("tsbench analyze errors", __doc__ or "", argv)
     rows, steps = [], []
-    for run in iter_runs(runs, load_tasks(split)):
+    for run in iter_runs(runs, load_tasks(split, runs)):
         summary, failing = run_errors(run.tr)
         base = {"run_id": run.run_id, "model": run.model, "condition": run.condition, "effort": run.effort,
                 "task_id": run.task_id, "class": run.cls, "correct": run.correct}

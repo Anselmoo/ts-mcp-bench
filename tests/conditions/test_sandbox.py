@@ -156,20 +156,22 @@ def test_evaluate_reports_each_reason_in_order():
 def test_method_info_for_every_state_of_the_probe(monkeypatch):
     monkeypatch.setattr(sandbox, "detect_container", lambda: None)
     assert sandbox.method_info(None, True) == {"method": "dry-run (not probed)", "reason": None, "container": None,
-                                               "probe": None}
+                                               "probe": None, "probe_model": None}
     assert sandbox.method_info({"passed": True}, True)["method"] == "dry-run (not probed)"
     assert sandbox.method_info(None, False) == {"method": "not yet probed", "reason": None, "container": None,
-                                                "probe": None}
+                                                "probe": None, "probe_model": None}
     ok = {"passed": True, "reasons": []}
-    assert sandbox.method_info(ok, False) == {"method": "builtin", "reason": None, "container": None, "probe": ok}
+    assert sandbox.method_info(ok, False) == {"method": "builtin", "reason": None, "container": None, "probe": ok,
+                                              "probe_model": None}
     unclear = {"passed": None, "reasons": ["API Error: 500", "again"]}
     assert sandbox.method_info(unclear, False) == {
         "method": "not evaluable", "reason": "sandbox probe not evaluable: API Error: 500; again", "container": None,
-        "probe": unclear}
+        "probe": unclear, "probe_model": None}
     failed = {"passed": False, "reasons": ["READ rc=[0]", "VENV missing"]}
     assert sandbox.method_info(failed, False) == {
         "method": "skipped", "reason": "builtin sandbox probe failed: READ rc=[0]; VENV missing",
-        "container": "no docker/podman on PATH; not built: only used if builtin fails", "probe": failed}
+        "container": "no docker/podman on PATH; not built: only used if builtin fails", "probe": failed,
+        "probe_model": None}
     monkeypatch.setattr(sandbox, "detect_container", lambda: "podman")
     assert sandbox.method_info({}, False)["container"] == "podman found; not built: only used if builtin fails"
     assert sandbox.method_info({}, False)["reason"] == "builtin sandbox probe failed: "

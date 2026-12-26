@@ -50,7 +50,8 @@ def test_git_commit_is_none_when_git_is_missing(monkeypatch):
 
 def test_claude_version_reads_the_version_line(monkeypatch):
     import shutil
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/claude" if name == "claude" else None)
+    monkeypatch.delenv("TSBENCH_CLAUDE", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: "/bin/claude" if name == "claude" else None)
     calls = _stub_run(monkeypatch, stdout="2.1.0 (Claude Code)\n")
     assert X.claude_version_probe() == "2.1.0 (Claude Code)"
     assert calls[0][0] == ["/bin/claude", "--version"]
@@ -59,9 +60,10 @@ def test_claude_version_reads_the_version_line(monkeypatch):
 
 def test_claude_version_is_none_without_claude_or_output(monkeypatch):
     import shutil
-    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.delenv("TSBENCH_CLAUDE", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: None)
     assert X.claude_version_probe() is None
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/claude")
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: "/bin/claude")
     _stub_run(monkeypatch, stdout="\n")
     assert X.claude_version_probe() is None
     _stub_run(monkeypatch, exc=OSError("broken"))

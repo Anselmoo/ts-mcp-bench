@@ -233,11 +233,10 @@ CASES = [
 
 def test_taxonomy_categories_and_constants():
     t = mod("tsbench.score.taxonomy")
-    assert len(t.CATEGORIES) == 15 and "wrong_items" in t.CATEGORIES
-    assert tuple(c for c in t.CATEGORIES if c != "wrong_items") == ("correct", "no_result", "max_turns", "budget",
-                                                                    "context_overflow", "api_error", "unparseable",
-                                                                    "false_refusal", "missed_limit", "gross_error",
-                                                                    "wrong_dq", "wrong_b", "wrong_c", "wrong_multiple")
+    assert len(t.CATEGORIES) == 16 and "wrong_items" in t.CATEGORIES and t.CATEGORIES[-1] == "no_point_error"
+    assert tuple(c for c in t.CATEGORIES if c not in ("wrong_items", "no_point_error")) == (
+        "correct", "no_result", "max_turns", "budget", "context_overflow", "api_error", "unparseable", "false_refusal",
+        "missed_limit", "gross_error", "wrong_dq", "wrong_b", "wrong_c", "wrong_multiple")
     assert t.GROSS_REL_ERR == 0.5
     assert t.FAILURE_COLUMNS == ["model", "condition", "effort", "category", "n", "share"]
 

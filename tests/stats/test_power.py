@@ -4,6 +4,8 @@ import csv
 from tsbench.stats import power
 from tsbench.stats.power import simulate, simulate_difference_in_differences
 
+CELL = ("--design", "cell")  # the Study 1 per-cell design; the default is the Study 2 pooled design
+
 
 def test_simulate_did_is_seeded_and_tracks_the_effect():
     big = simulate_difference_in_differences(55, 3, 0.86, 0.96, 0.38, 0.82, n_sim=60)
@@ -30,7 +32,7 @@ def test_simulate_without_an_effect_rarely_rejects_and_with_one_often_does():
 
 def test_main_writes_one_csv_row_per_n_and_k(tmp_path, capsys):
     out = tmp_path / "sub" / "power.csv"
-    code = power.main(["--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "10,12", "--k", "1,2", "--n-sim", "30",
+    code = power.main([*CELL, "--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "10,12", "--k", "1,2", "--n-sim", "30",
                        "--out", str(out)])
     assert code == 0
     rows = list(csv.DictReader(out.open(encoding="utf-8")))
@@ -46,8 +48,8 @@ def test_main_writes_one_csv_row_per_n_and_k(tmp_path, capsys):
 
 def test_main_passes_kappa_and_alpha_to_the_simulation(tmp_path):
     out = tmp_path / "power.csv"
-    power.main(["--p-a", "0.55", "--p-b", "0.9", "--kappa", "4", "--alpha", "0.01", "--n-tasks", "15", "--k", "3",
-                "--n-sim", "25", "--out", str(out)])
+    power.main([*CELL, "--p-a", "0.55", "--p-b", "0.9", "--kappa", "4", "--alpha", "0.01", "--n-tasks", "15",
+                "--k", "3", "--n-sim", "25", "--out", str(out)])
     row = next(csv.DictReader(out.open(encoding="utf-8")))
     assert (row["kappa"], row["alpha"]) == ("4.0", "0.01")
     assert float(row["power_wilcoxon"]) == power.simulate(15, 3, 0.55, 0.9, 4.0, 0.01, 25)[0]
@@ -161,7 +163,7 @@ def fake_simulate(monkeypatch):
 
 def test_main_defaults_for_grid_alpha_kappa_and_repeats(tmp_path, fake_simulate):
     out = tmp_path / "p.csv"
-    assert power.main(["--p-a", "0.55", "--p-b", "0.9", "--out", str(out)]) == 0
+    assert power.main([*CELL, "--p-a", "0.55", "--p-b", "0.9", "--out", str(out)]) == 0
     grid = [(n, k) for n in (20, 30, 40, 60) for k in (1, 3, 5)]
     assert [(c[0], c[1]) for c in fake_simulate] == grid
     assert all(c[2:] == (0.55, 0.9, 8.0, 0.05 / 4, 1000) for c in fake_simulate)
@@ -172,7 +174,7 @@ def test_main_defaults_for_grid_alpha_kappa_and_repeats(tmp_path, fake_simulate)
 
 
 def test_main_n_sim_option_reaches_the_simulation(tmp_path, fake_simulate):
-    power.main(["--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--n-sim", "123", "--out",
+    power.main([*CELL, "--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--n-sim", "123", "--out",
                 str(tmp_path / "p.csv")])
     assert fake_simulate == [(7, 2, 0.5, 0.9, 8.0, 0.05 / 4, 123)]
 
@@ -182,13 +184,13 @@ def test_main_requires_both_success_rates(capsys):
         power.main(["--p-b", "0.9"])
     assert exc.value.code == 2 and "--p-a" in capsys.readouterr().err
     with pytest.raises(SystemExit) as exc:
-        power.main(["--p-a", "0.5"])
+        power.main([*CELL, "--p-a", "0.5"])
     assert exc.value.code == 2 and "--p-b" in capsys.readouterr().err
 
 
 def test_main_default_out_is_power_csv_in_the_current_directory(tmp_path, monkeypatch, fake_simulate):
     monkeypatch.chdir(tmp_path)
-    power.main(["--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2"])
+    power.main([*CELL, "--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2"])
     assert (tmp_path / "power.csv").exists()
 
 
@@ -202,10 +204,11 @@ def test_main_creates_missing_folders_and_writes_utf8_csv_lines(tmp_path, monkey
 
     monkeypatch.setattr(pathlib.Path, "open", spy)
     out = tmp_path / "a" / "b" / "p.csv"
-    power.main(["--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--out", str(out)])
+    power.main([*CELL, "--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--out", str(out)])
     assert seen == [(("w",), {"newline": "", "encoding": "utf-8"})]
     assert out.read_bytes().startswith(b"n_tasks,k,p_a,p_b,kappa,alpha,power_wilcoxon,power_mcnemar\r\n7,2,")
-    power.main(["--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--out", str(out)])   # folder exists
+    # the folder exists now
+    power.main([*CELL, "--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--out", str(out)])
 
 
 def test_running_the_module_as_a_script_exits_with_main_status(tmp_path, monkeypatch):
@@ -224,8 +227,43 @@ def test_default_alpha_is_the_holm_worst_case_of_the_four_primary_tests(tmp_path
     """The primary Holm family is three H2 tests plus H3: the worst case is 0.05 / (len(MODELS) + 1)."""
     from tsbench.stats.hypotheses import MODELS
 
-    power.main(["--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--out", str(tmp_path / "p.csv")])
+    power.main([*CELL, "--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--out", str(tmp_path / "p.csv")])
     assert fake_simulate[0][5] == 0.05 / (len(MODELS) + 1) == 0.0125
-    power.main(["--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--alpha", "0.05",
+    power.main([*CELL, "--p-a", "0.5", "--p-b", "0.9", "--n-tasks", "7", "--k", "2", "--alpha", "0.05",
                 "--out", str(tmp_path / "p.csv")])
     assert fake_simulate[1][5] == 0.05
+
+
+# ------------------------------------------------------------------ the Study 2 pooled design (logit random effects)
+def test_the_pooled_design_lets_the_effect_differ_between_tasks():
+    """Red before the fix: AttributeError: module 'tsbench.stats.power' has no attribute 'latent_rates'. The per-cell
+    design shares one uniform latent between the conditions, so with p_b > p_a no task ever gets worse (checked
+    below on its own latent: 0 of 2000 tasks)."""
+    import numpy as np
+    from scipy import stats as st
+    u = np.random.default_rng(0).uniform(size=2000)
+    assert np.sum(st.beta.ppf(u, 0.8 * 8, 0.2 * 8) < st.beta.ppf(u, 0.7 * 8, 0.3 * 8)) == 0
+    lat = power.latent_rates(2000, {"a": 0.7, "b": 0.8}, np.random.default_rng(0))
+    worse = np.mean(lat["b"] < lat["a"])
+    assert 0.1 < worse < 0.35  # logit gap 0.54, condition noise sd 0.5 * sqrt(2): about 22 %
+    assert lat["a"].shape == (3, 2000)
+
+
+def test_the_pooled_power_is_low_without_an_effect_and_grows_with_it():
+    none = power.simulate_pooled(41, 3, 0.7, 0.7, n_sim=200)
+    assert none <= 0.06  # directional: about alpha / 2
+    small = power.simulate_pooled(41, 3, 0.7, 0.78, n_sim=200)
+    big = power.simulate_pooled(41, 3, 0.6, 0.9, n_sim=200)
+    assert none < small < big and big > 0.9
+    assert big == power.simulate_pooled(41, 3, 0.6, 0.9, n_sim=200)  # seeded
+
+
+def test_main_defaults_to_the_pooled_design_at_alpha_005(tmp_path):
+    """Red before the fix: the default alpha was the Study 1 family's 0.05 / 4 ("AssertionError: assert ('0.0125' ==
+    '0.05'"), and --design did not exist (SystemExit: 2)."""
+    out = tmp_path / "p.csv"
+    assert power.main(["--p-a", "0.6", "--p-b", "0.9", "--n-tasks", "41", "--k", "3", "--n-sim", "40",
+                       "--out", str(out)]) == 0
+    row = next(csv.DictReader(out.open(encoding="utf-8")))
+    assert row["alpha"] == "0.05" and row["models"] == "3"
+    assert float(row["power_pooled_sign_flip"]) == power.simulate_pooled(41, 3, 0.6, 0.9, n_sim=40)

@@ -29,14 +29,15 @@ import pathlib
 import re
 
 from tsbench.core.prereg import is_doi
+from tsbench.core.toolnames import is_bash
 from tsbench.score.artifacts import find_transcripts, result_of, scan_tool_calls, split_heredocs
 from tsbench.score.extract import STRUCTURED_TOOL, Transcript, flatten_text, read_transcript
 from tsbench.score.numeric import TRACE_RTOL, numbers_in
 from tsbench.score.score import extract_answer
 
-FORMAT = "tsbench.solution_path/1"
+# /2 (Study 2): `stdout` is the whole tool result, never cut (H-0e); `stdout_truncated` is gone
+FORMAT = "tsbench.solution_path/2"
 WEAK_BELOW = 50
-STDOUT_MAX = 20_000
 KEY_LINES_MAX = 12
 _EXIT = re.compile(r"(?:^|\n)\s*(?:Exit code|exit code|exit status|Exit status)[: ]+(-?\d+)")
 _TASK_OF = re.compile(r"^(?P<task>.+)-k\d+\.jsonl$")
@@ -111,8 +112,9 @@ def _key_lines(name: str, code: str) -> list[dict]:
 
 def _step(index: int, use: dict, res: dict, written: dict[str, int]) -> dict:
     inp: dict = use["input"] if isinstance(use.get("input"), dict) else {}
-    command = str(inp.get("command") or "") if use.get("name") == "Bash" else json.dumps(inp, ensure_ascii=False)
-    heredocs, skeleton = split_heredocs(command) if use.get("name") == "Bash" else ([], command)
+    bash = is_bash(use.get("name"))
+    command = str(inp.get("command") or "") if bash else json.dumps(inp, ensure_ascii=False)
+    heredocs, skeleton = split_heredocs(command) if bash else ([], command)
     scripts = []
     for j, h in enumerate(heredocs, 1):
         name = (h["name"] or f"inline_{j}.py").replace("\\", "/").rsplit("/", 1)[-1]
@@ -134,7 +136,7 @@ def _step(index: int, use: dict, res: dict, written: dict[str, int]) -> dict:
         "index": index, "tool": str(use.get("name") or ""), "description": str(inp.get("description") or ""),
         "command": command, "scripts": scripts, "runs": runs, "edits_in_place": bool(_EDITS.search(skeleton)),
         "exit": exit_code, "is_error": is_error,
-        "stdout": text[:STDOUT_MAX], "stdout_truncated": len(text) > STDOUT_MAX,
+        "stdout": text,
         "methods": [m for m, rx in METHODS.items() if rx.search(code_and_cmd)],
         "key_lines": [k for s in scripts for k in _key_lines(s["name"], s["code"])][:KEY_LINES_MAX],
         "produces": [],

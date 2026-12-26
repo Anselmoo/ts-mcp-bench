@@ -13,6 +13,7 @@ import re
 from collections import defaultdict
 
 from tsbench.analyze.common import accuracy, arguments, iter_runs, load_tasks, write_csv, write_readme
+from tsbench.core.toolnames import is_bash
 from tsbench.score.solution_path import METHODS, solution_path
 
 __all__ = ["CODE_TAGS", "ORDER", "main", "primary", "strategies"]
@@ -69,7 +70,7 @@ def strategies(path: dict) -> list[str]:
         if tool.startswith("mcp__"):
             short = tool.split("__", 2)[-1]
             tags.add("mcp_fit" if short in MCP_FIT else "mcp_table" if short in MCP_TABLE else "mcp_other")
-        elif tool == "Bash":
+        elif is_bash(tool):
             tags.add("bash")
             tags |= {tag for tag, rx in CODE_TAGS.items() if rx.search(step["command"])}
     if "bash" in tags and not tags & set(CODE_TAGS):
@@ -108,7 +109,7 @@ def _groups(rows: list[dict]) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     runs, out, split = arguments("tsbench analyze strategy", __doc__ or "", argv)
     rows = []
-    for run in iter_runs(runs, load_tasks(split)):
+    for run in iter_runs(runs, load_tasks(split, runs)):
         path = solution_path(run.path, label=run.run_id, task=run.task, tr=run.tr)
         tags = strategies(path)
         s = path["summary"]

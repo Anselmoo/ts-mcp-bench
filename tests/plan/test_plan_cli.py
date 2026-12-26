@@ -199,6 +199,23 @@ def test_validate_prints_ok_with_the_id_count_and_schema(tmp_path, capsys):
     assert capsys.readouterr().out == (f"OK plan_id={h['plan_id']} runs=1 schema_version={h['schema_version']}\n")
 
 
+def test_a_confirmatory_build_names_the_preregistration_in_both_headers(tmp_path, capsys, relabelled):
+    """The sealed header deposited with the preregistration names its DOI, and so does the clear plan; the plan_id is
+    unchanged by it. Red before the fix: "KeyError: 'preregistration_doi'"."""
+    clear = tmp_path / "elsewhere" / "plan.jsonl"
+    assert plan_cli.main(build_args(tmp_path / "plan.jsonl", "--i-have-preregistered", DOI, "--unseal-to", str(clear),
+                                    split="confirmatory")) == 0
+    sealed, opened = header(tmp_path / P.SEALED_NAME), header(clear)
+    assert sealed["preregistration_doi"] == opened["preregistration_doi"] == DOI
+    assert sealed["plan_id"] == P.plan_id_of(P.load_plan(clear).runs)
+
+
+def test_a_confirmatory_build_refuses_c_named(tmp_path, capsys, relabelled):
+    assert plan_cli.main(build_args(tmp_path / "plan.jsonl", "--i-have-preregistered", DOI, split="confirmatory",
+                                    conditions="A,C_named")) == 2
+    assert capsys.readouterr().err == "plan: a preregistered plan holds no exploratory condition: C_named\n"
+
+
 def test_validate_marks_a_sealed_plan(tmp_path, capsys, relabelled):
     assert plan_cli.main(build_args(tmp_path / "plan.jsonl", "--i-have-preregistered", DOI,
                                     split="confirmatory")) == 0
@@ -254,7 +271,7 @@ def test_an_unknown_condition_is_a_clean_plan_error_not_a_traceback(tmp_path, ca
     args = build_args(tmp_path / "plan.jsonl")
     args[args.index("--conditions") + 1] = "A,Z"
     assert plan_cli.main(args) == 2
-    assert capsys.readouterr().err == "plan: unknown condition 'Z'; choose from ['A', 'B', 'C']\n"
+    assert capsys.readouterr().err == "plan: unknown condition 'Z'; choose from ['A', 'B', 'C', 'C_named']\n"
     assert not (tmp_path / "plan.jsonl").exists()
 
 

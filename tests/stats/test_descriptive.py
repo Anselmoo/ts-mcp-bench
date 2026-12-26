@@ -183,3 +183,12 @@ def test_a_null_correct_flag_counts_as_not_correct():
     pc = {x["group"]: x for x in d.per_class_accuracy([row("T", "numerical", ""), row("T", "numerical", "True")])
           if x["grouping"] == "class"}
     assert (pc["numerical"]["n"], pc["numerical"]["n_correct"], pc["numerical"]["accuracy"]) == (2, 1, 0.5)
+
+
+def test_source_group_is_not_defined_for_task_set_v3():
+    """A v3 class mixes observed and synthetic bands, so no v3 row is put in a source group (methods.md 5.5).
+    Pins the stated rule (it held before; no red run)."""
+    for t in load("confirmatory", "v3") + load("pilot", "v3"):
+        assert d.source_group({"class": t["class"], "subtype": None}) is None
+    assert {t["band_source"].startswith("observed") for t in load("confirmatory", "v3")
+            if t["class"] == "K3_fullspectrum"} == {True, False}

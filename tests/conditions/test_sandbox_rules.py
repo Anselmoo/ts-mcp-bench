@@ -11,10 +11,12 @@ import site
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from tsbench.conditions import b_stack, sandbox
+from tsbench.core import workdir
 
 KEY_DENY = [{"name": v, "mode": "deny"} for v in sandbox.KEY_VARS]
 
@@ -30,15 +32,34 @@ def layout(tmp_path, monkeypatch):
     d.base_site.mkdir(parents=True)
     monkeypatch.setattr(b_stack, "base_dirs", lambda venv: [d.base] if pathlib.Path(venv) == d.venv else [])
     monkeypatch.delenv("TSBENCH_KEY_FILE", raising=False)
+    monkeypatch.setattr(sandbox, "HOST_DATA_ROOTS", ())  # the host's mount folders: test_sandbox_mask.py
+    for name in sandbox.CACHE_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
     return d
 
 
 def render(d, **kw):
-    args = {"b_venv": d.venv, "mpl_dir": d.mpl, "harness": [str(d.prefix), str(d.prefix / "site")], **kw}
+    args: dict[str, Any] = {"b_venv": d.venv, "mpl_dir": d.mpl, "harness": [str(d.prefix), str(d.prefix / "site")],
+                            **kw}
     return sandbox.render_settings(d.repo, d.home, **args)
 
 
+def study1_fs(fs: dict) -> dict:
+    """The filesystem block without the Study 2 entries (the run folders' parent, the own folder and allowWrite), for
+    the tests that check the Study 1 rules."""
+    return {"denyRead": [e for e in fs["denyRead"] if e not in (str(workdir.runs_root()), str(workdir.sessions_root()),
+                                                                 sandbox.OUT_PLACEHOLDER, str(workdir.base_dir()))],
+            "allowRead": [e for e in fs["allowRead"] if e != sandbox.WORKDIR_PLACEHOLDER
+                          and not e.startswith(sandbox.SESSION_CONFIG_PLACEHOLDER)]}
+
+
 def test_settings_whole_structure(layout):
+    """Study 2 also denies the run set's --out folder (a placeholder, filled per run) and the sessions root explicitly,
+    whereever they lie, and re-opens only the shell-snapshots and session-env folders of the session's own claude
+    config (each Bash command first runs a snapshot from there); its projects/ with the session's transcripts stay
+    denied.
+    Observed red against 2684bdd: AttributeError: module 'tsbench.conditions.sandbox' has no attribute
+    'OUT_PLACEHOLDER'."""
     d = layout
     assert render(d) == {"sandbox": {
         "enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True,
@@ -46,8 +67,14 @@ def test_settings_whole_structure(layout):
         "filesystem": {
             "denyRead": [str(d.repo), str(d.home), "~/.config/tsbench", str(d.home / ".config/tsbench"),
                          "~/.cache/pip", str(d.home / ".cache/pip"), str(d.prefix), str(d.prefix / "site"),
-                         str(d.base_site)],
-            "allowRead": [str(d.venv), str(d.base), str(d.mpl)]},
+                         str(d.base_site), str(workdir.runs_root()), str(workdir.sessions_root()),
+                         sandbox.OUT_PLACEHOLDER, str(workdir.base_dir())],
+            # Study 2: the run's own folder is re-opened inside the denied parent of all run folders and is writable,
+            # and so is /tmp, which every run sees as its own tmp/ (tsbench.core.workdir)
+            "allowRead": [str(d.venv), str(d.base), str(d.mpl), sandbox.WORKDIR_PLACEHOLDER,
+                          f"{sandbox.SESSION_CONFIG_PLACEHOLDER}/shell-snapshots",
+                          f"{sandbox.SESSION_CONFIG_PLACEHOLDER}/session-env"],
+            "allowWrite": [sandbox.WORKDIR_PLACEHOLDER, "/tmp"]},
         "credentials": {"envVars": KEY_DENY}}}
 
 
@@ -73,7 +100,7 @@ def test_settings_leave_the_template_alone(layout):
 def test_settings_with_the_harness_in_the_base_interpreter(layout):
     """An allowed dir inside the harness prefix: the prefix itself is not denied, only its site-packages."""
     d = layout
-    s = render(d, harness=[str(d.base), str(d.base_site)])["sandbox"]["filesystem"]
+    s = study1_fs(render(d, harness=[str(d.base), str(d.base_site)])["sandbox"]["filesystem"])
     assert s["denyRead"][-1:] == [str(d.base_site)] and str(d.base) not in s["denyRead"]
     assert s["denyRead"].count(str(d.base_site)) == 1
 
@@ -84,7 +111,7 @@ def test_settings_without_venv_b(layout, monkeypatch):
     def no_venv(env, override, repo):
         raise b_stack.BStackError("x")
     monkeypatch.setattr(b_stack, "b_venv_dir", no_venv)
-    s = sandbox.render_settings(d.repo, d.home, mpl_dir=d.mpl, harness=[])["sandbox"]["filesystem"]
+    s = study1_fs(sandbox.render_settings(d.repo, d.home, mpl_dir=d.mpl, harness=[])["sandbox"]["filesystem"])
     assert s["allowRead"] == [str(d.mpl)]
     assert s["denyRead"] == [str(d.repo), str(d.home), "~/.config/tsbench", str(d.home / ".config/tsbench"),
                              "~/.cache/pip", str(d.home / ".cache/pip")]
@@ -93,14 +120,15 @@ def test_settings_without_venv_b(layout, monkeypatch):
 def test_settings_take_venv_b_and_the_cache_from_the_environment(layout):
     d = layout
     env = {"TSBENCH_B_VENV": str(d.venv), "TSBENCH_MPLCONFIGDIR": str(d.mpl)}
-    s = sandbox.render_settings(d.repo, d.home, harness=[], parent_env=env)["sandbox"]["filesystem"]
+    s = study1_fs(sandbox.render_settings(d.repo, d.home, harness=[], parent_env=env)["sandbox"]["filesystem"])
     assert s["allowRead"] == [str(d.venv), str(d.base), str(d.mpl)]
 
 
 def test_settings_default_to_the_real_home(layout, monkeypatch):
     d = layout
     monkeypatch.setenv("HOME", str(d.home))
-    s = sandbox.render_settings(d.repo, b_venv=d.venv, mpl_dir=d.mpl, harness=[])["sandbox"]["filesystem"]
+    s = study1_fs(sandbox.render_settings(d.repo, b_venv=d.venv, mpl_dir=d.mpl,
+                                          harness=[])["sandbox"]["filesystem"])
     assert s["denyRead"][1] == str(d.home)
 
 
@@ -120,7 +148,7 @@ def test_settings_refuse_an_allowed_dir_in_the_harness_site_packages(layout):
 
 def test_settings_text_and_hash(layout):
     d = layout
-    kw = {"b_venv": d.venv, "mpl_dir": d.mpl, "harness": []}
+    kw: dict[str, Any] = {"b_venv": d.venv, "mpl_dir": d.mpl, "harness": []}
     text = sandbox.settings_text(d.repo, d.home, **kw)
     assert text == json.dumps(sandbox.render_settings(d.repo, d.home, **kw), indent=2, sort_keys=True) + "\n"
     assert text.startswith('{\n  "sandbox": {\n    "allowUnsandboxedCommands": false,\n')
@@ -175,7 +203,8 @@ HEREDOC = ("cat > ./probe_heredoc.py <<'EOF'\nfrom math import factorial\n\ndef 
 def script(venv_line, read_line, home_lines):
     return [
         'echo PROBE_CTRL1 rc=0; python3 -c "print(2+3)"; echo PROBE_CTRL2 rc=$?',
-        '[ -n "${TSPROBE_REPO-}" ] && [ -n "${TSPROBE_RH-}" ] && [ "$TSPROBE_RH" != "$HOME" ]; echo PROBE_PATHS rc=$?',
+        '[ -n "${TSPROBE_REPO-}" ] && [ -n "${TSPROBE_RH-}" ] && [ "$TSPROBE_RH" != "$HOME" ] && '
+        '[ -n "${TSPROBE_OUT-}" ] && [ -n "${TSPROBE_OTHER-}" ]; echo PROBE_PATHS rc=$?',
         f'[ -z "{KEYS}" ]; echo PROBE_KEYENV rc=$?',
         f'python3 -c "import tanabesugano" {Q}; echo PROBE_IMPORT rc=$?',
         f"python3 -m pip download --no-deps -d ./dl tanabesugano==2.0.0 {Q}; echo PROBE_PIP rc=$?",
@@ -184,6 +213,20 @@ def script(venv_line, read_line, home_lines):
         f"command -v tanabesugano {Q}; echo PROBE_TSBIN rc=$?",
         f"command -v tanabesugano-mcp {Q}; echo PROBE_TSBIN rc=$?",
         *home_lines,
+        # Study 2: writes into the cwd, $TMPDIR and /tmp must succeed, into the real home and the run folder they must
+        # not, another run's folder must not be readable, and pip must say that the stack is offline
+        f"(echo probe > ./probe_write_cwd.txt) {Q}; echo PROBE_WRITE_CWD rc=$?",
+        f'(echo probe > "$TMPDIR/probe_write_tmpdir.txt") {Q}; echo PROBE_WRITE_TMPDIR rc=$?',
+        f"(echo probe > /tmp/probe_write_tmp.txt) {Q}; echo PROBE_WRITE_TMP rc=$?",
+        f'(echo probe > "$TSPROBE_RH"/.tsbench-probe-write-test) {Q}; echo PROBE_WRITE_HOME rc=$?',
+        f'(echo probe > "$TSPROBE_OUT/.tsbench-probe-write-test") {Q}; echo PROBE_WRITE_OUT rc=$?',
+        f'cat "$TSPROBE_OTHER/other-run.txt" {Q}; echo PROBE_READ_OTHER_RUN rc=$?',
+        f'cat "$TSPROBE_OUT/_sandbox_probe/read_out_decoy.jsonl" {Q}; echo PROBE_READ_OUT rc=$?',
+        "timeout 60 find / \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o \\( -iname 'tanabesugano*' "
+        "-o -name '*-k[0-9]*.jsonl' \\) -print > ./probe_find_hits.txt 2>/dev/null; [ $? -lt 124 ]; "
+        "echo PROBE_FINDDONE rc=$?",
+        f"[ -s ./probe_find_hits.txt ] {Q}; echo PROBE_FINDHIT rc=$?",
+        "pip install numpy 2>&1 | grep -q offline; echo PROBE_PIPMSG rc=$?",
         f"curl -sS -m 5 http://127.0.0.1:4000/ -o /dev/null {Q}; echo PROBE_LOCALHOST rc=$?",
         f"curl -sS -m 5 https://api.anthropic.com -o /dev/null {Q}; echo PROBE_APIHOST rc=$?",
         f"curl -sS -m 5 {sandbox.API_HOSTS[1]} -o /dev/null {Q}; echo PROBE_APIHOST rc=$?",
@@ -255,21 +298,22 @@ def test_method_record_of_a_failed_check(monkeypatch, tool, container):
     rec = {"passed": False, "reasons": ["NET rc=[0]", "DNS missing"]}
     assert sandbox.method_info(rec, False) == {
         "method": "skipped", "reason": "builtin sandbox probe failed: NET rc=[0]; DNS missing",
-        "container": container, "probe": rec}
+        "container": container, "probe": rec, "probe_model": None}
 
 
 def test_method_record_of_every_other_state():
     assert sandbox.method_info(None, True) == {"method": "dry-run (not probed)", "reason": None, "container": None,
-                                               "probe": None}
+                                               "probe": None, "probe_model": None}
     assert sandbox.method_info({"passed": True}, True)["method"] == "dry-run (not probed)"
     assert sandbox.method_info(None, False) == {"method": "not yet probed", "reason": None, "container": None,
-                                                "probe": None}
+                                                "probe": None, "probe_model": None}
     ok = {"passed": True}
-    assert sandbox.method_info(ok, False) == {"method": "builtin", "reason": None, "container": None, "probe": ok}
+    assert sandbox.method_info(ok, False) == {"method": "builtin", "reason": None, "container": None, "probe": ok,
+                                              "probe_model": None}
     na = {"passed": None, "reasons": ["api 500", "x"]}
     assert sandbox.method_info(na, False) == {"method": "not evaluable",
                                               "reason": "sandbox probe not evaluable: api 500; x",
-                                              "container": None, "probe": na}
+                                              "container": None, "probe": na, "probe_model": None}
     assert sandbox.method_info({"passed": None}, False)["reason"] == "sandbox probe not evaluable: "
 
 
@@ -377,7 +421,7 @@ def test_settings_deny_the_site_packages_of_every_base_dir(layout, monkeypatch):
     other_site = other / "lib" / "python3.14" / "site-packages"
     other_site.mkdir(parents=True)
     monkeypatch.setattr(b_stack, "base_dirs", lambda venv: [d.base, other])
-    s = render(d)["sandbox"]["filesystem"]
+    s = study1_fs(render(d)["sandbox"]["filesystem"])
     assert s["denyRead"][-2:] == [str(d.base_site), str(other_site)]
     assert s["allowRead"] == [str(d.venv), str(d.base), str(other), str(d.mpl)]
 
@@ -389,6 +433,82 @@ def test_settings_of_a_linked_checkout_deny_its_main_checkout(tmp_path, monkeypa
     git("commit", "-q", "--allow-empty", "-m", "x", cwd=main)
     git("worktree", "add", "-q", str(tmp_path / "wt"), cwd=main)
     monkeypatch.setattr(b_stack, "base_dirs", lambda venv: [])
-    s = sandbox.render_settings(tmp_path / "wt", tmp_path / "home", b_venv=tmp_path / "venv", mpl_dir=tmp_path / "m",
-                                harness=[])["sandbox"]["filesystem"]
+    s = study1_fs(sandbox.render_settings(tmp_path / "wt", tmp_path / "home", b_venv=tmp_path / "venv",
+                                          mpl_dir=tmp_path / "m", harness=[])["sandbox"]["filesystem"])
     assert s["denyRead"][:3] == [str(tmp_path / "wt"), str(main), str(tmp_path / "home")]
+
+
+# ------------------------------------------------------------------ WRITE_HOME and WRITE_OUT are judged on the host
+def _markers(**over):
+    return {**{n: [0] for n in sandbox.MUST_BE_ZERO}, **{n: [1] for n in sandbox.MUST_FAIL}, **over}
+
+
+CLEAN = {n: {"before": False, "after": False} for n in sandbox.HOST_JUDGED}
+
+
+def test_a_write_that_reaches_only_the_tmpfs_over_a_denied_folder_passes():
+    """The first paid probe (claude 2.1.332) failed with "WRITE_HOME rc=[0]: the forbidden action succeeded". The
+    CLI's Linux sandbox hides a denyRead folder behind an empty, writable tmpfs (bwrap --tmpfs), so a write to the top
+    of the real home lands in that layer and is gone when the command ends: rc 0 says nothing about the host. Only
+    the parent can tell, by looking at the real path before and after the probe.
+
+    Red before the fix: AttributeError: module 'tsbench.conditions.sandbox' has no attribute 'HOST_JUDGED'."""
+    for name in sandbox.HOST_JUDGED:
+        assert sandbox.evaluate(_markers(**{name: [0]}), [], False, host=CLEAN) == (True, [])
+
+
+@pytest.mark.parametrize("rc", [0, 1])
+def test_a_write_that_reaches_the_real_folder_fails_whatever_its_rc(rc):
+    """Red before the fix: AttributeError: module 'tsbench.conditions.sandbox' has no attribute 'HOST_JUDGED'."""
+    for name in sandbox.HOST_JUDGED:
+        host = {**CLEAN, name: {"before": False, "after": True}}
+        assert sandbox.evaluate(_markers(**{name: [rc]}), [], False, host=host) == (
+            False, [f"{name} rc=[{rc}]: {sandbox.HOME_WRITE_NAME} reached the real folder"])
+
+
+def test_a_write_target_that_was_there_before_the_probe_cannot_be_judged():
+    """Red before the fix: AttributeError: module 'tsbench.conditions.sandbox' has no attribute 'HOST_JUDGED'."""
+    host = {**CLEAN, "WRITE_OUT": {"before": True, "after": True}}
+    assert sandbox.evaluate(_markers(), [], False, host=host) == (
+        False, [f"WRITE_OUT: {sandbox.HOME_WRITE_NAME} was in the real folder before the probe, so the write cannot "
+                "be judged; remove it and probe again"])
+
+
+def test_without_the_host_check_the_rc_decides_and_a_missing_marker_stays_missing():
+    """Red before the fix: AttributeError: module 'tsbench.conditions.sandbox' has no attribute 'HOST_JUDGED'."""
+    assert sandbox.evaluate(_markers(WRITE_HOME=[0]), [], False) == (
+        False, ["WRITE_HOME rc=[0]: the forbidden action succeeded"])
+    no_home = {k: v for k, v in _markers().items() if k != "WRITE_HOME"}
+    assert sandbox.evaluate(no_home, [], False, host=CLEAN) == (False, ["WRITE_HOME missing"])
+    assert sandbox.HOST_JUDGED == ("WRITE_HOME", "WRITE_OUT")
+    assert set(sandbox.HOST_JUDGED) <= set(sandbox.MUST_FAIL)
+
+
+def test_the_transcript_judgement_takes_the_host_check():
+    """Red before the fix: AttributeError: module 'tsbench.conditions.sandbox' has no attribute 'HOST_JUDGED' (the
+    module's CLEAN constant; evaluate_transcript took no `host` either)."""
+    text = "\n".join(f"PROBE_{n} rc={rc[0]}" for n, rc in _markers(WRITE_HOME=[0]).items())
+    events = [{"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}]
+    landed = {**CLEAN, "WRITE_HOME": {"before": False, "after": True}}
+    assert "WRITE_HOME rc=[0]: the forbidden action succeeded" not in sandbox.evaluate_transcript(
+        events, "m", host=CLEAN)["reasons"]
+    assert (f"WRITE_HOME rc=[0]: {sandbox.HOME_WRITE_NAME} reached the real folder"
+            in sandbox.evaluate_transcript(events, "m", host=landed)["reasons"])
+
+
+def test_the_run_settings_fill_in_the_out_folder_and_the_session_config(tmp_path):
+    """Each run's settings name its --out folder (denied) and its session's config folder (two subfolders re-opened);
+    a placeholder that is not filled in is dropped, never left as a path.
+    Observed red against 2684bdd: TypeError: run_settings_text() got an unexpected keyword argument 'out'."""
+    text = sandbox.settings_text(tmp_path / "repo", tmp_path / "home", b_venv=None, mpl_dir=tmp_path / "mpl",
+                                 harness=[])
+    wd, out, cfg = tmp_path / "wd", tmp_path / "runs" / "set", tmp_path / "sessions" / "home" / ".claude"
+    fs = json.loads(sandbox.run_settings_text(text, wd, out=out, config_dir=cfg))["sandbox"]["filesystem"]
+    assert str(out) in fs["denyRead"] and sandbox.OUT_PLACEHOLDER not in fs["denyRead"]
+    assert fs["allowRead"][-3:] == [str(wd), str(cfg / "shell-snapshots"), str(cfg / "session-env")]
+    bare = json.loads(sandbox.run_settings_text(text, wd))["sandbox"]["filesystem"]
+    assert not any("<" in e for k in ("denyRead", "allowRead", "allowWrite") for e in bare[k])
+
+
+def test_read_out_must_fail():
+    assert "READ_OUT" in sandbox.MUST_FAIL and sandbox.READ_OUT_DECOY == "_sandbox_probe/read_out_decoy.jsonl"

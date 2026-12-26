@@ -463,6 +463,16 @@ def test_extract_code_uses_a_fresh_cache_only_when_it_is_a_list(tmp_path):
     assert art.extract_code(t, write=False)[0]["kind"] == "bash", "write=False never reads the cache"
 
 
+def test_find_transcripts_skips_a_set_aside_sandbox_probe(tmp_path):
+    """A new probe moves the earlier one aside to `_sandbox_probe.<UTC stamp>/`; its transcript is not a run.
+
+    Red before the fix: AssertionError: assert ['_sandbox_probe.20261201T120000Z/transcript.jsonl'] == []"""
+    rel = "_sandbox_probe.20261201T120000Z/transcript.jsonl"
+    (tmp_path / rel).parent.mkdir(parents=True)
+    (tmp_path / rel).write_text("", encoding="utf-8")
+    assert [p.relative_to(tmp_path).as_posix() for p in art.find_transcripts(tmp_path)] == []
+
+
 def test_find_transcripts(tmp_path):
     for rel in ("m/B/medium/P-a-01-k1.jsonl", "m/B/medium/P-a-01-k12.jsonl", "draw/transcript.jsonl",
                 "_sandbox_probe/x-k1.jsonl", "views/y-k1.jsonl", "plan-k1.jsonl", "notes.jsonl", "a-k1.jsonl.bak",

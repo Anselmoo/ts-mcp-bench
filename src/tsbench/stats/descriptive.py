@@ -52,7 +52,9 @@ def _cell(row: dict) -> tuple[str, str, str]:
 def source_group(row: dict) -> str | None:
     """'literature' for experimental spectra, 'synthetic' for generated ones, None for the rest.
 
-    Expected out-of-scope subtypes (charge_transfer, jahn_teller) belong to neither group.
+    Expected out-of-scope subtypes (charge_transfer, jahn_teller) belong to neither group. Not defined for task set
+    v3: a v3 class (K1-K6) mixes observed and synthetic bands (the task record's `band_source`, not in scores.csv), so
+    a v3 row belongs to neither group.
     """
     cls = _text(row.get("class"))
     # literature_all: the bands are the table's published maxima

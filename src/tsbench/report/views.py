@@ -7,7 +7,8 @@ For every run set (a folder with MANIFEST.json, see tsbench.score.run_sets) this
 (a sortable table of all runs, each linking its page). With `--out` an overview page lists every run set and links its
 index. A page shows: the run's identity (model, condition, effort, task, k, plan id), the user and system prompt
 (from `plan.jsonl`, else from the pilot task set and the system-prompt file named in the sidecar), the images the runner
-harvested, the final answer and the JSON line parsed from it, every tool call with its (truncated) result, the result
+harvested, the final answer and the JSON line parsed from it, every tool call with its whole input and result (a long
+one folded away), the result
 event (turns, cost, time) and the `scores.csv` row.
 
 Every page is self-contained (inline CSS and one small inline sort script, no external resource, a strict
@@ -33,8 +34,10 @@ from tsbench.report.base import run_split
 from tsbench.report.page import href
 from tsbench.score.extract import final_answer, read_transcript
 from tsbench.score.run_sets import RunSet, run_sets_in
-from tsbench.score.score import find_transcripts
+from tsbench.score.score import effort_shown, effort_used_at, find_transcripts
 
+# the prompt, the system prompt, the argv and the answer text are cut at INPUT_TRUNC_CHARS; tool calls never are (H-0e):
+# views_macros.folded shows one longer than 2000 characters folded away, whole
 TRUNCATE_CHARS = 2000
 INPUT_TRUNC_CHARS = 4000
 
@@ -167,7 +170,7 @@ def tool_calls(events: list[dict]) -> list[dict]:
 
 def render_view(*, rid: str, rel: pathlib.PurePosixPath, tr, meta: dict, record: dict | None, score_row: dict | None,
                 fallback_prompt: str | None, fallback_system: str | None, plan_id: str | None,
-                raw_path: pathlib.Path | None = None) -> str:
+                raw_path: pathlib.Path | None = None, effort_used: str | None = None) -> str:
     depth = len(rel.parts)  # views/<m>/<c>/<e>/<file>: climb to <runs>
     raw_href = "../" * depth + urllib.parse.quote(str(rel.with_suffix(".jsonl")))
     index_href = "../" * (depth - 1) + "INDEX.html"
@@ -184,13 +187,16 @@ def render_view(*, rid: str, rel: pathlib.PurePosixPath, tr, meta: dict, record:
         p = rel.parts
         facts[0:5] = [("model", p[0]), ("condition", p[1]), ("effort", p[2]), ("task", rel.stem.rsplit("-k", 1)[0]),
                       ("k", rel.stem.rsplit("-k", 1)[-1])]
+    if effort_used and len(rel.parts) > 2 and effort_used != rel.parts[2]:  # the effort rule raised the level
+        facts.insert(3, ("effort sent", effort_used))
     calls = []
     for i, c in enumerate(tool_calls(tr.events), 1):
         inp = c["input"] if isinstance(c["input"], str) else json.dumps(c["input"], indent=1, ensure_ascii=False,
                                                                        sort_keys=True)
         state = "error" if c["is_error"] else ("no result" if c["result"] is None else "")
-        calls.append({"n": i, "name": _text(c["name"]), "state": state, "input": truncate(inp or "", TRUNCATE_CHARS),
-                      "result": truncate(c["result"] or "", TRUNCATE_CHARS)})
+        # the whole input and result of every tool call (H-0e: no cut); the page folds a long one away
+        calls.append({"n": i, "name": _text(c["name"]), "state": state, "input": inp or "",
+                      "result": c["result"] or ""})
     score = None
     if score_row is not None:
         good = str(score_row.get("correct")).lower() in ("true", "1")
@@ -261,16 +267,17 @@ def render_dir(runs, split: str = "pilot") -> dict:
         fallback_prompt = None
         if record is None:
             if task_prompts is None:
-                from tsbench.tasks import load
-                task_prompts = {t["id"]: t["prompt"] for t in load(split)}
+                from tsbench.report.base import tasks_of_runs
+                task_prompts = {t["id"]: t["prompt"] for t in tasks_of_runs(runs, split).values()}
             fallback_prompt = task_prompts.get(task_id)
         score_row = scores.get((model, cond, effort, task_id, str(k)))
+        used = effort_used_at(path, effort, meta)
         target = views / pathlib.Path(*rel.parts)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(render_view(rid=rid, rel=rel, tr=tr, meta=meta, record=record, score_row=score_row,
                                       fallback_prompt=fallback_prompt,
                                       fallback_system=system_prompt_from_argv(meta, runs),
-                                      plan_id=plan_id, raw_path=path), encoding="utf-8")
+                                      plan_id=plan_id, raw_path=path, effort_used=used), encoding="utf-8")
         res = tr.result or {}
         err = "no result" if tr.result is None else (res.get("subtype") if res.get("is_error") else "")
         rows.append(
@@ -280,7 +287,7 @@ def render_dir(runs, split: str = "pilot") -> dict:
                 "class": (score_row or {}).get("class") or (record or {}).get("task_class") or "",
                 "condition": cond,
                 "model": model,
-                "effort": effort,
+                "effort": effort_shown(effort, used),
                 "correct": (score_row or {}).get("correct"),
                 "error": err,
                 "cost": res.get("total_cost_usd", ""),
