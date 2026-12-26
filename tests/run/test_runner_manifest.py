@@ -2117,7 +2117,7 @@ def test_a_gateway_run_prints_no_cost_figure(tmp_path, capsys):
 
 def test_a_real_run_records_the_sha256_of_the_claude_binary(tmp_path, real_mode, monkeypatch):
     """The manifest names the binary that ran by its sha256, so a reader can check from the deposit that every run of
-    the set used the frozen claude CLI (compliance check 3, reviewer point 1).
+    the set used the frozen claude CLI.
 
     Red before the fix: AssertionError: assert {'real': 'fak...used': 'real'} == {'used': 'rea...'} (Right contains 1
     more item: {'sha256': ...})"""

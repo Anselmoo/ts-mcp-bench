@@ -1,5 +1,5 @@
-"""Rules of the v3 scorer that were tightened after the scorer audit: the interval rule, the interval verdicts, the
-series order, missing and extra series members, the out-of-scope answer of a series and the abstention column.
+"""Rules of the v3 scorer that were tightened before the confirmatory runs: the interval rule, the interval verdicts,
+the series order, missing and extra series members, the out-of-scope answer of a series and the abstention column.
 
 The answers go to `numeric.score_v3` directly unless a test says otherwise. Every task is a complete v3 record
 (`scored` checks this); the references are made up for the rules and are no chemistry claim. Each test that pins a

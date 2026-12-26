@@ -3,9 +3,9 @@
 Benchmark of language models on Tanabe-Sugano ligand-field tasks under three tool conditions: no tools, a code
 interpreter, and the TanabeSugano MCP server.
 
-This repository holds the TS-MCP benchmark (`tsbench`): Claude models (and, exploratory, open models through a gateway)
-solve Tanabe–Sugano tasks — fit Dq, B and C to an absorption spectrum, read a term diagram, find a spin crossover —
-under three conditions:
+This repository holds the TS-MCP benchmark (`tsbench`) and the results obtained with it. Claude models and open-weight
+models solve Tanabe–Sugano tasks: they fit Dq, B and C to the band positions of an absorption spectrum and decide which
+of these parameters the bands determine. Every task is run under three conditions:
 
 | Condition | The model gets | What it measures |
 |---|---|---|
@@ -13,7 +13,32 @@ under three conditions:
 | **B** | Bash in a sandbox with a fixed Python stack (numpy, scipy, sympy, matplotlib; no `tanabesugano`) | what it computes with a general code interpreter |
 | **C** | the `tanabesugano` MCP server, nothing else | what it does with the domain server |
 
-The confirmatory tasks are published as a hash only (`src/tsbench/data/tasks/tasks.sha256`, line `confirmatory`).
+## The study
+
+Six models, three Claude and three open-weight, worked on 53 tasks under the three conditions, three times each. This
+gives 2862 runs. The study was preregistered before the first run.
+
+| What | Where |
+|---|---|
+| Preregistration | [10.5281/zenodo.24841401](https://doi.org/10.5281/zenodo.24841401) |
+| Tasks with reference values | `src/tsbench/data/tasks/v3/tasks.jsonl` |
+| Results and analysis | `results/study-2/` |
+| Code the runs were made with | commit `3785c7e94fbd6bbf8264b1a0a68785b078611806` |
+
+The folder is called `study-2` because the repository also keeps an earlier study with its own task set and
+preregistration ([10.5281/zenodo.23889782](https://doi.org/10.5281/zenodo.23889782)). Its results are in
+`results/study-1/`. `results/README.md` compares the two.
+
+## Reproduce the results
+
+```bash
+python results/study-2/unpack.py                 # unpack the runs and check every file
+uv run --locked python results/study-2/analysis/reproduce.py --data runs/study2/confirmatory --check
+```
+
+The second command computes every table and figure again, compares each file with the published one and checks 853
+numbers against their tables. It calls no model. The runs need about 13 GB of disk space.
+`results/study-2/analysis/README.md` leads from each figure back to its data.
 
 ## The pipeline in one picture
 
@@ -72,6 +97,7 @@ all of it, makes no model call unless you add `--probe --out DIR`, installs noth
 
 | Page | For |
 |---|---|
+| `results/README.md` | this study and the earlier one side by side: tasks, runs, checksums and analysis |
 | `docs/pipeline.md` | the stages, their files, the hash chain and the CI pipeline |
 | `docs/methods.md` | the task record, answer format, runs, run plan and metric definitions |
 | `docs/functional-test.md` | the functional test of this repository and how to read its report |

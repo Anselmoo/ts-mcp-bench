@@ -121,8 +121,8 @@ S2-P-K1_anchor-03 (low-spin d6, 22 100 and 30 050 cm-1: 1T1g and 1T2g, Dq 2382, 
 anchors S2-C-K1_anchor-02 and -04, whose Study 1 prompts gave no spin state and now say "high-spin" (without it,
 low-spin fits at the C/B edge of the box decided their class: -02 was kept and -04 moved to K5; with it both are K1),
 and the three textbook spectra of K3: [Mn(H2O)6]2+ and MnI2 (S2-C-K3_fullspectrum-01, -02; the prompt says the three
-bands are those of the three lowest spin-forbidden levels, i.e. 4T1(G), 4T2(G), 4A1/4E(G)) and [Ni(H2O)6]2+ (-03;
-three spin-allowed bands and the 15 400 cm-1 shoulder as the lowest spin-forbidden band, 1E(D), Jørgensen's
+bands are those of the three lowest spin-forbidden levels, i.e. 4T1g(G), 4T2g(G), 4A1g/4Eg(G)) and [Ni(H2O)6]2+ (-03;
+three spin-allowed bands and the 15 400 cm-1 shoulder as the lowest spin-forbidden band, 1Eg(D), Jørgensen's
 assignment). Each of these fits equals the textbook-assignment fit and is the only minimum in the admissible region
 (checked also with an independent multistart fitter). It leaves the two high-spin d7 spurious-band slots unchanged
 (they have exactly three excited quartets). A prompt without such a statement keeps the free optimal assignment. A
@@ -134,8 +134,8 @@ the admissible region of a 3d ion (Dq 250-4000, B 350-1300, C/B 3.0-6.0 cm-1; th
 polish, with C/B as the coordinate of a free C). Two kinds of grid node are polished: every grid local minimum (one per
 plateau), and, for every assignment of the bands that is optimal somewhere on the grid, the best node of every
 connected region of nodes with that assignment. The second kind finds minima that a coarse grid shows no local
-minimum for: in S2-C-K3_fullspectrum-10 the band at 22 190 cm-1 fits 1A1 and 1T2 equally well (C moves only the
-singlets), and the grid's local minima alone found only the 1A1 minimum. Polished points within 0.5 % of each other in every
+minimum for: in S2-C-K3_fullspectrum-10 the band at 22 190 cm-1 fits 1A1g and 1T2g equally well (C moves only the
+singlets), and the grid's local minima alone found only the 1A1g minimum. Polished points within 0.5 % of each other in every
 parameter are one minimum, represented by its point of lowest RMSE. The region is fixed a priori, the same for every
 slot, and is a modelling assumption of the reference: a fit that the bands allow only outside it does not count.
 Every reference and task record states it (`admissible_region`). Synthetic bands are oracle levels at drawn parameters

@@ -80,9 +80,9 @@ The page is one file: it holds every image and every code block of the runs, who
 reach 100 MB; the images and code of a run card are copied in when its class is opened. `--page-budget MB` limits what
 the images and figures take; beyond it they are only linked to their file beside the page. `--publication`, implied
 by the confirmatory split, refuses to write a page with a link to a local file (exit status 2).
-`--images results/images` adds what a run left outside its folder, from `<run set>.index.csv`; a file that is not what
+`--images results/study-1/images` adds what a run left outside its folder, from `<run set>.index.csv`; a file that is not what
 the index says stops the build.
-`--redactions results/REDACTIONS.csv` is for a page built from the published copy of a run set, whose machine paths were
+`--redactions results/study-1/REDACTIONS.csv` is for a page built from the published copy of a run set, whose machine paths were
 replaced: a transcript whose hash is the logged published one and whose logged original is the hash of the manifest
 counts as matching, and the page says how many went through the replacement.
 

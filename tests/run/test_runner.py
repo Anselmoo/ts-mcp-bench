@@ -942,7 +942,7 @@ def real_args(tmp_path, conds="A,B,C", extra=()):
 
 
 def test_the_gateway_probe_model_is_fixed_and_does_not_depend_on_the_plan():
-    """A gateway plan with only qwen3-30b-a3b-instruct-2507 (which never ran the probe script on terra) is probed with
+    """A gateway plan with only qwen3-30b-a3b-instruct-2507 (which never ran the probe script) is probed with
     qwen3.5-397b-a17b; the direct API keeps the Haiku probe model. The manifest's sandbox block names the model.
 
     Red before the fix: AssertionError: assert ('gwdg-qwen3.5-397b', 'gwdg-qwen3-coder-next') ==
@@ -3602,7 +3602,7 @@ def usd(est: dict | None) -> float:
 
 def test_gateway_flag_on_a_plan_built_without_gateway_is_refused(tmp_path, plan_file, capsys):
     """A plan file fixes whether its runs go through a gateway. `--gateway` on a plan built without it would drop the
-    cost-samples requirement and all USD booking for a direct Claude run set (compliance check 2, NOTE N2), so it is
+    cost-samples requirement and all USD booking for a direct Claude run set, so it is
     refused before anything runs. A gateway plan still needs no flag.
 
     Red before the fix: Failed: DID NOT RAISE SystemExit (the run went ahead, done=1)"""
