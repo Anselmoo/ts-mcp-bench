@@ -34,10 +34,12 @@ preregistration ([10.5281/zenodo.23889782](https://doi.org/10.5281/zenodo.238897
 ```bash
 python results/study-2/unpack.py                 # unpack the runs and check every file
 uv run --locked python results/study-2/analysis/reproduce.py --data runs/study2/confirmatory --check
+mkdir check && cd check && python3 ../results/study-2/verify.py ..   # separate check of the main results
 ```
 
 The second command computes every table and figure again, compares each file with the published one and checks 853
-numbers against their tables. It calls no model. The runs need about 13 GB of disk space.
+numbers against their tables. The third one recalculates the differences between server and shell and the counts of correct
+runs and errors from the recorded scores, without any code of the benchmark. Neither calls a model. The runs need about 13 GB of disk space.
 `results/study-2/analysis/README.md` leads from each figure back to its data.
 
 ## The pipeline in one picture

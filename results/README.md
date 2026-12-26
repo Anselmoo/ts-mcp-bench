@@ -17,6 +17,8 @@ Two studies, one folder each, with every evaluated run.
 `study-1/` was `results/` in release v0.1.0. Its files are unchanged, only the folder is new; paths in its own README
 and reports are relative to `study-1/`.
 
+`study-2/verify.py` recalculates the main results from the recorded scores with the Python standard library only.
+
 `study-2/unpack.py` puts the runs into `runs/study2`: the confirmatory runs, the pilots, the schema and smoke runs,
 and the plans. Machine paths and the account name are replaced by placeholders (`<HOME>`, `<B_VENV>`, `<REPO>`,
 `<USER>`); `study-2/REDACTIONS.csv` lists every changed file with its sha256 before and after. Nothing else in a file is
