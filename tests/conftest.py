@@ -7,6 +7,7 @@ import pathlib
 import demo_runs
 import pytest
 
+from tsbench.conditions.sandbox import CACHE_ENV_VARS
 from tsbench.run import runner
 
 _RUN_BASE: str | None = None
@@ -43,6 +44,8 @@ def isolated_env(monkeypatch):
     for name in list(os.environ):
         if name.startswith("FAKE_"):
             monkeypatch.delenv(name)
+    for name in CACHE_ENV_VARS:  # the sandbox settings name these folders; the setup-uv action sets UV_CACHE_DIR
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(runner.shutil, "which", lambda *a, **k: None)
 
 
